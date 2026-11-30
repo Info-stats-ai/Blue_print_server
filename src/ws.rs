@@ -1837,6 +1837,46 @@ impl Hub {
         Self::all_claims(channel)
     }
 
+    /// One agent asks for one piece of code before writing it. Requests are
+    /// answered one at a time under the hub's lock, so of two agents asking
+    /// for the same definition at the same moment only the first gets it.
+    /// Granted: it's added to the asker's claims and everyone's claims come
+    /// back to broadcast. Refused: the claim that holds it comes back.
+    pub async fn request_claim(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        claim: FileClaim,
+    ) -> Result<Vec<FileClaim>, FileClaim> {
+        let mut map = self.inner.write().await;
+        let Some(channel) = map.get_mut(session_id) else {
+            // No session to coordinate with: nothing can be in the way.
+            return Ok(Vec::new());
+        };
+        if let Some(holder) = channel
+            .claims
+            .iter()
+            .filter(|(owner, _)| owner.as_str() != user_id)
+            .flat_map(|(_, claims)| claims.iter())
+            .find(|other| other.overlaps(&claim))
+        {
+            return Err(holder.clone());
+        }
+        let mine = channel.claims.entry(user_id.to_string()).or_default();
+        match mine.iter_mut().find(|held| held.path == claim.path && held.holder == claim.holder) {
+            Some(held) if held.symbols.is_empty() || claim.symbols.is_empty() => held.symbols.clear(),
+            Some(held) => {
+                for symbol in claim.symbols {
+                    if !held.symbols.contains(&symbol) {
+                        held.symbols.push(symbol);
+                    }
+                }
+            }
+            None => mine.push(FileClaim { user_id: Some(user_id.to_string()), ..claim }),
+        }
+        Ok(Self::all_claims(channel))
+    }
+
     pub async fn get_claims(&self, session_id: &str) -> Vec<FileClaim> {
         let map = self.inner.read().await;
         map.get(session_id).map(Self::all_claims).unwrap_or_default()
@@ -2075,7 +2115,7 @@ pub struct WsQuery {
 }
 
 /// What this server can handle, sent in the snapshot so clients know.
-const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames"];
+const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests"];
 
 /// The lane a connection on `branch` syncs in, given the session's main
 /// branch.
@@ -2631,6 +2671,9 @@ enum ClientMessage {
     TaskUpdate { id: String, status: String },
     // The files this user's agents hold right now, replacing the last set.
     SetClaims { claims: Vec<FileClaim> },
+    // An agent asks for one piece of code before writing it; answered with
+    // `claim_reply` (same `request_id`) right away.
+    ClaimRequest { request_id: u64, claim: FileClaim },
     // Owner only: whether the team agent follows the chat and speaks up on
     // its own (see listen.rs).
     SetAgentListens { on: bool },
@@ -3209,6 +3252,22 @@ async fn handle_client_message(
                 .await;
             None
         }
+        ClientMessage::ClaimRequest { request_id, claim } => match state.hub.request_claim(session_id, user_id, claim).await {
+            Ok(claims) => {
+                // Everyone learns about it now, not on the next claims tick.
+                state
+                    .hub
+                    .broadcast(session_id, &json!({"type": "claims", "claims": claims}))
+                    .await;
+                Some(json!({"type": "claim_reply", "request_id": request_id, "granted": true}))
+            }
+            Err(holder) => Some(json!({
+                "type": "claim_reply",
+                "request_id": request_id,
+                "granted": false,
+                "holder": holder,
+            })),
+        },
         ClientMessage::TaskUpdate { id, status } => {
             team::update_task_status(state, session_id, user_id, &id, &status).await;
             None
@@ -4262,6 +4321,46 @@ mod tests {
         let claims = hub.get_claims("s1").await;
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].path, "ui.tsx");
+    }
+
+    #[tokio::test]
+    async fn two_agents_asking_for_the_same_function_at_once_only_one_gets_it() {
+        let hub = std::sync::Arc::new(Hub::new());
+        hub.add_peer("s1", "alice").await;
+        hub.add_peer("s1", "bob").await;
+        let claim = |symbols: &[&str]| FileClaim {
+            path: "cart.py".to_string(),
+            holder: "agent panel".to_string(),
+            user_id: None,
+            symbols: symbols.iter().map(|symbol| symbol.to_string()).collect(),
+        };
+        // Both ask at the same moment, many times over: exactly one wins each round.
+        for _ in 0..50 {
+            hub.set_claims("s1", "alice", Vec::new()).await;
+            hub.set_claims("s1", "bob", Vec::new()).await;
+            let (a, b) = tokio::join!(
+                hub.request_claim("s1", "alice", claim(&["Cart.checkout"])),
+                hub.request_claim("s1", "bob", claim(&["Cart.checkout"])),
+            );
+            assert!(a.is_ok() != b.is_ok(), "exactly one agent gets checkout()");
+            let refused = a.err().or(b.err()).unwrap();
+            assert_eq!(refused.symbols, vec!["Cart.checkout".to_string()]);
+            assert!(refused.user_id.is_some(), "the refusal says whose agent holds it");
+        }
+        // A different function in the same file is fine; the whole file is not.
+        hub.set_claims("s1", "bob", Vec::new()).await;
+        hub.set_claims("s1", "alice", Vec::new()).await;
+        assert!(hub.request_claim("s1", "alice", claim(&["Cart.checkout"])).await.is_ok());
+        assert!(hub.request_claim("s1", "bob", claim(&["Cart.add"])).await.is_ok());
+        assert!(hub.request_claim("s1", "bob", claim(&[])).await.is_err());
+        // Asking again for what you hold is a yes, and adds to it.
+        let claims = hub.request_claim("s1", "alice", claim(&["Cart.total"])).await.unwrap();
+        let alice: Vec<&FileClaim> = claims.iter().filter(|c| c.user_id.as_deref() == Some("alice")).collect();
+        assert_eq!(alice.len(), 1);
+        assert_eq!(alice[0].symbols, vec!["Cart.checkout".to_string(), "Cart.total".to_string()]);
+        // Leaving frees it.
+        hub.remove_peer("s1", "alice").await;
+        assert!(hub.request_claim("s1", "bob", claim(&["Cart.checkout"])).await.is_ok());
     }
 
     #[tokio::test]
