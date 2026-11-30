@@ -1,7 +1,7 @@
 {
   "$schema": "https://railway.com/railway.schema.json",
   "build": {
-    "buildCommand": "git config --global url.\"https://${I_IDE_READ_PAT}@github.com/\".insteadOf \"https://github.com/\" && cargo build --release && mkdir -p bin && cp target/release/blueprint-server bin/blueprint-server"
+    "buildCommand": "git config --global url.\"https://x-access-token:${I_IDE_READ_PAT}@github.com/\".insteadOf \"https://github.com/\" && cargo build --release && mkdir -p bin && cp target/release/blueprint-server bin/blueprint-server"
   },
   "deploy": {
     "startCommand": "./bin/blueprint-server"
