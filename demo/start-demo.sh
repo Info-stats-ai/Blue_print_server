@@ -155,6 +155,27 @@ copy_real_app() {
   echo "$app"
 }
 
+# Demo windows open on the laptop's own screen, never on an external monitor
+# (the person works there). DEMO_WINDOW_POSITION="x,y" and
+# DEMO_WINDOW_SIZE="w,h" override it. Needs a build that reads signed
+# ZED_WINDOW_POSITION; older builds ignore a negative one.
+if [ -z "${DEMO_WINDOW_POSITION:-}" ]; then
+  LAPTOP=$(osascript -l JavaScript -e 'ObjC.import("AppKit");
+var s=$.NSScreen.screens, main=s.objectAtIndex(0).frame, out="";
+for (var i=0;i<s.count;i++){var sc=s.objectAtIndex(i); if (sc.localizedName.js.indexOf("Built-in")>=0){var f=sc.frame;
+var top=main.size.height-(f.origin.y+f.size.height);
+out=Math.round(f.origin.x)+","+Math.round(top+28)+" "+Math.round(f.size.width)+","+Math.round(f.size.height-40);}}
+out' 2>/dev/null || true)
+  if [ -n "$LAPTOP" ]; then
+    DEMO_WINDOW_POSITION=${LAPTOP%% *}
+    DEMO_WINDOW_SIZE=${LAPTOP##* }
+  fi
+fi
+WINDOW_ENV=()
+if [ -n "${DEMO_WINDOW_POSITION:-}" ] && [ -n "${DEMO_WINDOW_SIZE:-}" ]; then
+  WINDOW_ENV=(--env ZED_WINDOW_POSITION="$DEMO_WINDOW_POSITION" --env ZED_WINDOW_SIZE="$DEMO_WINDOW_SIZE")
+fi
+
 launch() {
   local name=$1 token=$2 user_id=$3
   local home="$STATE/$name"
@@ -185,6 +206,7 @@ JSON
     --env I_IDE_API_URL="$BASE/api" \
     --env ZED_STATELESS=1 \
     ${KEY_ENV[@]+"${KEY_ENV[@]}"} \
+    ${WINDOW_ENV[@]+"${WINDOW_ENV[@]}"} \
     --stdout "$home/ide.log" --stderr "$home/ide.log" \
     --args --user-data-dir "$home/data" "$project_dir" "i-ide://i-mode/join/$SESSION.$INVITE"
   # `open` returns before the app's pid is known; find it by its data dir.
