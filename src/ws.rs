@@ -602,6 +602,13 @@ mod agent_run_tests {
         assert_eq!(reviewed.reviews.len(), 1);
         assert_eq!(reviewed.reviews[0].verdict, "changes");
 
+        // A second click on the same thumb takes the review back.
+        let mut withdrawn = verdict("bob");
+        withdrawn.verdict = "withdrawn".into();
+        let unreviewed = hub.review_agent_run("s", "alice", "r1", withdrawn).await.unwrap();
+        assert!(unreviewed.reviews.is_empty());
+        hub.review_agent_run("s", "alice", "r1", reviewed.reviews[0].clone()).await.unwrap();
+
         // A finished run doesn't start again, and keeps its reviews on update.
         assert!(hub.record_agent_run("s", run("alice", "r1", "running")).await.is_none());
         let runs = hub.recent_agent_runs("s").await;
@@ -1972,7 +1979,9 @@ impl Hub {
             return Err("the run hasn't finished");
         }
         run.reviews.retain(|existing| existing.reviewer_id != review.reviewer_id);
-        run.reviews.push(review);
+        if review.verdict != VERDICT_WITHDRAWN {
+            run.reviews.push(review);
+        }
         Ok(run.clone())
     }
 
@@ -2811,7 +2820,15 @@ struct IntentChange {
 const MAX_INTENT_CHANGES: usize = 12;
 
 const AGENT_RUN_STATUSES: &[&str] = &["running", "done", "failed", "stopped"];
-const AGENT_RUN_VERDICTS: &[&str] = &["accepted", "changes"];
+// "withdrawn" takes back the reviewer's own earlier review: a second click
+// on the thumb they already chose.
+/// What sealed chat messages and saved AI steps are bound to (see
+/// `store::seal_text`).
+pub const CHAT_TEXT: &str = "chat";
+pub const STEP_TEXT: &str = "step";
+
+const AGENT_RUN_VERDICTS: &[&str] = &["accepted", "changes", "withdrawn"];
+const VERDICT_WITHDRAWN: &str = "withdrawn";
 const RECENT_AGENT_RUNS: usize = 30;
 const MAX_RUN_FILES: usize = 50;
 
@@ -2916,6 +2933,12 @@ async fn remembered_agent_steps(pool: &sqlx::SqlitePool, session_id: &str) -> Ve
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    let mut rows = rows;
+    if let Ok(mut conn) = pool.acquire().await
+        && let Err(error) = crate::store::open_texts(&mut conn, session_id, STEP_TEXT, rows.iter_mut().map(|row| &mut row.3)).await
+    {
+        eprintln!("ws: opening saved agent steps for {session_id} failed: {error}");
+    }
     rows.into_iter()
         .rev()
         .map(|(user_id, agent, kind, text, path, run_id, at)| {
@@ -3472,19 +3495,25 @@ async fn handle_client_message(
             });
             let step = state.hub.record_agent_step(session_id, user_id, step).await?;
             state.hub.broadcast(session_id, &step).await;
+            // Kept steps are stored sealed with the session's key.
             if remember
-                && let Err(error) = sqlx::query(
-                    "INSERT INTO agent_steps (session_id, user_id, agent, kind, text, path, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(session_id)
-                .bind(user_id)
-                .bind(&agent)
-                .bind(&kind)
-                .bind(&text)
-                .bind(&path)
-                .bind(&run_id)
-                .bind(at)
-                .execute(&state.pool)
+                && let Err(error) = async {
+                    let mut conn = state.pool.acquire().await?;
+                    let sealed = crate::store::seal_text(&mut conn, session_id, STEP_TEXT, &text).await?;
+                    sqlx::query(
+                        "INSERT INTO agent_steps (session_id, user_id, agent, kind, text, path, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(session_id)
+                    .bind(user_id)
+                    .bind(&agent)
+                    .bind(&kind)
+                    .bind(&sealed)
+                    .bind(&path)
+                    .bind(&run_id)
+                    .bind(at)
+                    .execute(&mut *conn)
+                    .await
+                }
                 .await
             {
                 eprintln!("ws: saving an agent step for {session_id} failed: {error}");
@@ -3674,6 +3703,8 @@ async fn load_chat_page(
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     rows.reverse();
+    let mut conn = state.pool.acquire().await?;
+    crate::store::open_texts(&mut conn, session_id, CHAT_TEXT, rows.iter_mut().map(|row| &mut row.text)).await?;
     Ok((rows, has_more))
 }
 
@@ -3689,14 +3720,21 @@ pub async fn post_chat(
 ) -> ChatMessage {
     let chat_lock = state.hub.chat_lock(session_id);
     let ordering = chat_lock.lock().await;
-    let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO chat_messages (session_id, sender, author, text) VALUES (?, ?, ?, ?) RETURNING id",
-    )
-    .bind(session_id)
-    .bind(sender)
-    .bind(&author)
-    .bind(&text)
-    .fetch_one(&state.pool)
+    // Stored sealed with the session's key; everyone in the session still
+    // gets the plain text below, over the encrypted connection.
+    let id = async {
+        let mut conn = state.pool.acquire().await?;
+        let sealed = crate::store::seal_text(&mut conn, session_id, CHAT_TEXT, &text).await?;
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO chat_messages (session_id, sender, author, text) VALUES (?, ?, ?, ?) RETURNING id",
+        )
+        .bind(session_id)
+        .bind(sender)
+        .bind(&author)
+        .bind(&sealed)
+        .fetch_one(&mut *conn)
+        .await
+    }
     .await
     .unwrap_or_else(|error| {
         eprintln!("ws: storing chat message in session {session_id} failed: {error}");

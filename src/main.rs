@@ -216,6 +216,7 @@ async fn main() {
         .route("/sessions/{id}/memory", get(memory::search_handler))
         .route("/sessions/{id}/history", get(history::list_handler).delete(history::delete_many_handler))
         .route("/sessions/{id}/history/usage", get(history::usage_handler))
+        .route("/sessions/{id}/history/project/{version}", get(history::project_handler))
         .route(
             "/sessions/{id}/history/{version}",
             get(history::version_handler).delete(history::delete_version_handler),

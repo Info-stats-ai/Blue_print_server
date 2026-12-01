@@ -314,6 +314,10 @@ async fn corpus(pool: &sqlx::SqlitePool, session_id: &str) -> Vec<Item> {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    let mut steps = steps;
+    if let Ok(mut conn) = pool.acquire().await {
+        let _ = crate::store::open_texts(&mut conn, session_id, crate::ws::STEP_TEXT, steps.iter_mut().map(|step| &mut step.3)).await;
+    }
     for (user_id, run_id, agent, text, at) in steps {
         // A step of a run that isn't trusted waits with its run.
         if let Some(run_id) = run_id
@@ -369,6 +373,10 @@ async fn corpus(pool: &sqlx::SqlitePool, session_id: &str) -> Vec<Item> {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    let mut chat = chat;
+    if let Ok(mut conn) = pool.acquire().await {
+        let _ = crate::store::open_texts(&mut conn, session_id, crate::ws::CHAT_TEXT, chat.iter_mut().map(|row| &mut row.2)).await;
+    }
     for (id, sender, text, at) in chat {
         let sender = sender.split('@').next().unwrap_or(&sender).to_string();
         if text.chars().count() >= MIN_CHAT_CHARS {

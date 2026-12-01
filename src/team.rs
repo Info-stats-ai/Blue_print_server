@@ -205,6 +205,14 @@ async fn run_digest_job(state: AppState, session_id: String) {
     }
 }
 
+/// Chat rows as read from the database, opened (they're stored sealed).
+async fn open_chat_texts(state: &AppState, session_id: &str, messages: &mut [ChatMessage]) -> Result<(), String> {
+    let mut conn = state.pool.acquire().await.map_err(|error| error.to_string())?;
+    crate::store::open_texts(&mut conn, session_id, ws::CHAT_TEXT, messages.iter_mut().map(|message| &mut message.text))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Folds every message after the current digest into it, in bounded
 /// batches. Callers that need an up-to-date digest (the planner) await it.
 pub async fn refresh_digest(state: &AppState, session_id: &str) -> Result<(), String> {
@@ -224,6 +232,8 @@ pub async fn refresh_digest(state: &AppState, session_id: &str) -> Result<(), St
         .fetch_all(&state.pool)
         .await
         .map_err(|error| error.to_string())?;
+        let mut messages = messages;
+        open_chat_texts(state, session_id, &mut messages).await?;
         let Some(last) = messages.last() else {
             return Ok(());
         };
@@ -440,6 +450,7 @@ async fn assign_tasks(state: &AppState, session_id: &str, requested_by: &str) ->
     .await
     .map_err(|error| error.to_string())?;
     recent.reverse();
+    open_chat_texts(state, session_id, &mut recent).await?;
     if recent.is_empty() && digest.is_empty() {
         return Err("there's nothing to plan from yet. Write in the team chat what needs doing, then press Assign tasks".to_string());
     }

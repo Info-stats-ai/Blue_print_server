@@ -290,13 +290,56 @@ fn unwrap_key(master: &[u8; 32], session_id: &str, wrapped: &[u8]) -> Result<[u8
 pub struct SessionKeys {
     id_key: [u8; 32],
     cipher: XChaCha20Poly1305,
+    text_cipher: XChaCha20Poly1305,
 }
 
 impl SessionKeys {
     fn new(key: &[u8; 32]) -> Self {
         let id_key = blake3::derive_key("i-ide 2026 chunk id", key);
         let encryption = blake3::derive_key("i-ide 2026 chunk encryption", key);
-        Self { id_key, cipher: XChaCha20Poly1305::new((&encryption).into()) }
+        let text = blake3::derive_key("i-ide 2026 text encryption", key);
+        Self {
+            id_key,
+            cipher: XChaCha20Poly1305::new((&encryption).into()),
+            text_cipher: XChaCha20Poly1305::new((&text).into()),
+        }
+    }
+
+    /// `plain` sealed for a text column: `enc1:` and base64 of the nonce and
+    /// ciphertext. `purpose` ("chat", "step", ...) is bound in, so a sealed
+    /// chat message can't be passed off as another kind of row.
+    pub fn seal_text(&self, session_id: &str, purpose: &str, plain: &str) -> String {
+        use base64::Engine as _;
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let aad = [session_id.as_bytes(), b"\0", purpose.as_bytes()].concat();
+        let sealed = self
+            .text_cipher
+            .encrypt(&nonce, Payload { msg: plain.as_bytes(), aad: &aad })
+            .expect("encryption can't fail");
+        let body = base64::engine::general_purpose::STANDARD_NO_PAD.encode([nonce.as_slice(), &sealed].concat());
+        format!("{TEXT_PREFIX}{body}")
+    }
+
+    /// The text `seal_text` sealed; a row from before sealing comes back as
+    /// it was stored.
+    pub fn open_text(&self, session_id: &str, purpose: &str, stored: &str) -> Result<String> {
+        use base64::Engine as _;
+        let Some(body) = stored.strip_prefix(TEXT_PREFIX) else {
+            return Ok(stored.to_string());
+        };
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(body)
+            .map_err(|_| fail("a sealed text isn't valid base64"))?;
+        if bytes.len() < NONCE_LEN {
+            return Err(fail("a sealed text is too short"));
+        }
+        let nonce = XNonce::from_slice(&bytes[..NONCE_LEN]);
+        let aad = [session_id.as_bytes(), b"\0", purpose.as_bytes()].concat();
+        let plain = self
+            .text_cipher
+            .decrypt(nonce, Payload { msg: &bytes[NONCE_LEN..], aad: &aad })
+            .map_err(|_| fail("a sealed text failed its integrity check"))?;
+        String::from_utf8(plain).map_err(|_| fail("a sealed text isn't UTF-8"))
     }
 
     fn chunk_id(&self, chunk: &[u8]) -> [u8; ID_LEN] {
@@ -381,6 +424,44 @@ pub async fn session_keys(conn: &mut sqlx::SqliteConnection, session_id: &str, c
     }
     cache.insert(wrapped, keys.clone());
     Ok(Some(keys))
+}
+
+// --- Text at rest -------------------------------------------------------------
+//
+// Chat messages and saved AI steps are short texts read back in pages, so
+// each is sealed whole (no chunking) with a key derived from the session's.
+// Rows written before sealing began stay plain and read back as they are.
+
+const TEXT_PREFIX: &str = "enc1:";
+
+/// What the database shows when a sealed text can't be opened (its session
+/// key was shredded, or the row was tampered with).
+pub const UNREADABLE_TEXT: &str = "(this message can't be read)";
+
+/// `plain` sealed with `session_id`'s key (made now if it has none).
+pub async fn seal_text(conn: &mut sqlx::SqliteConnection, session_id: &str, purpose: &str, plain: &str) -> Result<String> {
+    let keys = session_keys(conn, session_id, true).await?.ok_or_else(|| fail("no session key"))?;
+    Ok(keys.seal_text(session_id, purpose, plain))
+}
+
+/// Opens many texts of one session with one key lookup. A text that can't
+/// be opened reads as `UNREADABLE_TEXT` rather than failing the whole page.
+pub async fn open_texts<'a>(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    purpose: &str,
+    texts: impl IntoIterator<Item = &'a mut String>,
+) -> Result<()> {
+    let mut texts: Vec<&mut String> = texts.into_iter().filter(|text| text.starts_with(TEXT_PREFIX)).collect();
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let keys = session_keys(conn, session_id, false).await?;
+    for text in texts.iter_mut() {
+        let opened = keys.as_ref().and_then(|keys| keys.open_text(session_id, purpose, text).ok());
+        **text = opened.unwrap_or_else(|| UNREADABLE_TEXT.to_string());
+    }
+    Ok(())
 }
 
 // --- Storing and reading ----------------------------------------------------
@@ -545,6 +626,28 @@ pub fn spawn_collector(pool: sqlx::SqlitePool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chat_is_sealed_at_rest_and_old_plain_rows_still_read() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let sealed = seal_text(&mut conn, "s1", "chat", "refunds within 30 days").await.unwrap();
+        assert!(sealed.starts_with(TEXT_PREFIX) && !sealed.contains("refunds"), "the database never shows the words");
+        assert_ne!(sealed, seal_text(&mut conn, "s1", "chat", "refunds within 30 days").await.unwrap(), "a fresh nonce each time");
+
+        let mut rows = vec![sealed.clone(), "written before sealing".to_string()];
+        open_texts(&mut conn, "s1", "chat", rows.iter_mut()).await.unwrap();
+        assert_eq!(rows, ["refunds within 30 days", "written before sealing"]);
+
+        // Another session's key, or another kind of row, doesn't open it.
+        seal_text(&mut conn, "s2", "chat", "x").await.unwrap();
+        let mut elsewhere = vec![sealed.clone()];
+        open_texts(&mut conn, "s2", "chat", elsewhere.iter_mut()).await.unwrap();
+        assert_eq!(elsewhere, [UNREADABLE_TEXT]);
+        let mut as_step = vec![sealed];
+        open_texts(&mut conn, "s1", "step", as_step.iter_mut()).await.unwrap();
+        assert_eq!(as_step, [UNREADABLE_TEXT]);
+    }
 
     fn sample_code(lines: usize, seed: u64) -> String {
         let mut state = seed;

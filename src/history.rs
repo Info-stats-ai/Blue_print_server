@@ -16,7 +16,9 @@ use crate::auth::AuthUser;
 use crate::errors::AppError;
 use crate::store;
 
-const VERSIONS_KEPT_PER_FILE: i64 = 200;
+// Deduplicated chunks make each kept version cheap, so a busy file keeps a
+// long trail: its newest 1,000 versions.
+const VERSIONS_KEPT_PER_FILE: i64 = 1_000;
 const MAX_LISTED: i64 = 200;
 
 fn line_counts(previous: &str, content: &str) -> (i64, i64) {
@@ -311,6 +313,96 @@ pub async fn version_handler(
         .await?
         .ok_or_else(|| AppError::NotFound("no such version".into()))?;
     Ok(Json(VersionContent { info, content }))
+}
+
+// --- The whole project at one moment ----------------------------------------
+
+/// Files sent back for one project restore, at most: a guard against a
+/// session that synced a huge tree, not a limit real projects meet.
+const MAX_PROJECT_FILES: i64 = 5_000;
+
+#[derive(Serialize)]
+pub struct ProjectFile {
+    path: String,
+    version_id: i64,
+    content: String,
+}
+
+#[derive(Serialize)]
+pub struct ProjectAt {
+    /// The change the project is shown as of.
+    as_of: VersionInfo,
+    /// Every file's newest version up to and including `as_of`.
+    files: Vec<ProjectFile>,
+    /// Files whose history starts after `as_of`: they didn't exist yet then.
+    newer_paths: Vec<String>,
+}
+
+/// Each file of `session_id` on `branch` as it was right after version
+/// `version_id`, and the files first shared after it.
+pub async fn project_at(
+    pool: &sqlx::SqlitePool,
+    session_id: &str,
+    branch: &str,
+    version_id: i64,
+) -> Result<(Vec<ProjectFile>, Vec<String>), sqlx::Error> {
+    let newest: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT path, MAX(id) FROM file_versions WHERE session_id = ? AND branch = ? AND id <= ? \
+         GROUP BY path ORDER BY path LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(branch)
+    .bind(version_id)
+    .bind(MAX_PROJECT_FILES)
+    .fetch_all(pool)
+    .await?;
+    let mut files = Vec::with_capacity(newest.len());
+    for (path, id) in newest {
+        if let Some(content) = content_of(pool, session_id, id).await? {
+            files.push(ProjectFile { path, version_id: id, content });
+        }
+    }
+    let newer_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM file_versions WHERE session_id = ? AND branch = ? \
+         GROUP BY path HAVING MIN(id) > ? ORDER BY path LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(branch)
+    .bind(version_id)
+    .bind(MAX_PROJECT_FILES)
+    .fetch_all(pool)
+    .await?;
+    Ok((files, newer_paths))
+}
+
+#[derive(Deserialize)]
+pub struct ProjectParams {
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+/// `GET /sessions/{id}/history/project/{version}`: the whole project as it
+/// was right after one change, for putting everything back to that moment.
+pub async fn project_handler(
+    State(state): State<AppState>,
+    Extension(AuthUser(user_id)): Extension<AuthUser>,
+    Path((session_id, version_id)): Path<(String, i64)>,
+    Query(params): Query<ProjectParams>,
+) -> Result<Json<ProjectAt>, AppError> {
+    crate::handlers::require_member(&state, &session_id, &user_id).await?;
+    let branch = crate::ws::clean_branch(params.branch.as_deref().unwrap_or_default());
+    let as_of: Option<VersionInfo> = sqlx::query_as(
+        "SELECT id, path, user_id, origin, added, removed, created_at FROM file_versions \
+         WHERE session_id = ? AND id = ? AND branch = ?",
+    )
+    .bind(&session_id)
+    .bind(version_id)
+    .bind(&branch)
+    .fetch_optional(&state.pool)
+    .await?;
+    let as_of = as_of.ok_or_else(|| AppError::NotFound("no such version".into()))?;
+    let (files, newer_paths) = project_at(&state.pool, &session_id, &branch, version_id).await?;
+    Ok(Json(ProjectAt { as_of, files, newer_paths }))
 }
 
 // --- Snapshots ---------------------------------------------------------------
@@ -627,6 +719,31 @@ mod tests {
         }
         assert_eq!(content_of(&pool, "s", listed[1].id).await.unwrap().as_deref(), Some("x = 2\ny = 3\n"));
         assert_eq!(content_of(&pool, "other", listed[1].id).await.unwrap(), None, "another session's version isn't readable");
+    }
+
+    #[tokio::test]
+    async fn the_whole_project_comes_back_as_it_was_at_any_change() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        record(&pool, "s", "a.py", "", "a1\n", None, "alice", None).await.unwrap();
+        record(&pool, "s", "b.py", "", "b1\n", None, "bob", None).await.unwrap();
+        let moment = versions(&pool, "s", None, "", 1).await.unwrap()[0].id;
+        // After the moment: a.py changes, c.py is new, and another branch and
+        // another session change too.
+        record(&pool, "s", "a.py", "", "a2\n", None, "alice", None).await.unwrap();
+        record(&pool, "s", "c.py", "", "c1\n", None, "bob", None).await.unwrap();
+        record(&pool, "s", "b.py", "feature", "b-feature\n", None, "bob", None).await.unwrap();
+        record(&pool, "other", "a.py", "", "secret\n", None, "carol", None).await.unwrap();
+
+        let (files, newer) = project_at(&pool, "s", "", moment).await.unwrap();
+        let files: Vec<(&str, &str)> = files.iter().map(|f| (f.path.as_str(), f.content.as_str())).collect();
+        assert_eq!(files, [("a.py", "a1\n"), ("b.py", "b1\n")]);
+        assert_eq!(newer, ["c.py"], "a file first shared later didn't exist at that moment");
+
+        // The newest change gives today's project.
+        let latest = versions(&pool, "s", None, "", 1).await.unwrap()[0].id;
+        let (files, newer) = project_at(&pool, "s", "", latest).await.unwrap();
+        assert_eq!(files.iter().map(|f| f.content.as_str()).collect::<Vec<_>>(), ["a2\n", "b1\n", "c1\n"]);
+        assert!(newer.is_empty());
     }
 
     #[test]
