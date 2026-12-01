@@ -428,8 +428,9 @@ pub async fn session_keys(conn: &mut sqlx::SqliteConnection, session_id: &str, c
 
 // --- Text at rest -------------------------------------------------------------
 //
-// Chat messages and saved AI steps are short texts read back in pages, so
-// each is sealed whole (no chunking) with a key derived from the session's.
+// Chat messages, saved AI steps, the team summary and pinned decisions are
+// short texts read back in pages, so each is sealed whole (no chunking) with
+// a key derived from the session's.
 // Rows written before sealing began stay plain and read back as they are.
 
 const TEXT_PREFIX: &str = "enc1:";

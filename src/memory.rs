@@ -64,6 +64,11 @@ pub async fn decisions(pool: &sqlx::SqlitePool, session_id: &str) -> Vec<Decisio
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    // Stored sealed with the session's key.
+    let mut rows = rows;
+    if let Ok(mut conn) = pool.acquire().await {
+        let _ = crate::store::open_texts(&mut conn, session_id, crate::ws::DECISION_TEXT, rows.iter_mut().map(|row| &mut row.1)).await;
+    }
     rows.into_iter()
         .map(|(id, text, pinned_by, created_at)| Decision { id, text, pinned_by, created_at })
         .collect()
@@ -102,9 +107,12 @@ pub async fn pin(
         }
     }
     let mut transaction = pool.begin().await.map_err(|_| "couldn't save the decision")?;
+    let sealed = crate::store::seal_text(&mut transaction, session_id, crate::ws::DECISION_TEXT, &text)
+        .await
+        .map_err(|_| "couldn't save the decision")?;
     let id = sqlx::query("INSERT INTO decisions (session_id, text, pinned_by, created_at) VALUES (?, ?, ?, ?)")
         .bind(session_id)
-        .bind(&text)
+        .bind(&sealed)
         .bind(user_id)
         .bind(chrono::Utc::now().to_rfc3339())
         .execute(&mut *transaction)
@@ -804,6 +812,10 @@ mod tests {
         let new = pin(&pool, "s", "bob", "Late fees are 50 cents per day", Some(old)).await.unwrap();
         let live = decisions(&pool, "s").await;
         assert_eq!(live.iter().map(|d| d.id).collect::<Vec<_>>(), vec![new]);
+        // Stored sealed, read back as written.
+        assert_eq!(live[0].text, "Late fees are 50 cents per day");
+        let (stored,): (String,) = sqlx::query_as("SELECT text FROM decisions WHERE id = ?").bind(new).fetch_one(&pool).await.unwrap();
+        assert!(stored.starts_with("enc1:") && !stored.contains("Late fees"));
         let (removed, superseded_by): (i64, Option<i64>) =
             sqlx::query_as("SELECT removed, superseded_by FROM decisions WHERE id = ?").bind(old).fetch_one(&pool).await.unwrap();
         assert_eq!((removed, superseded_by), (1, Some(new)));

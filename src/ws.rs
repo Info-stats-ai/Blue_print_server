@@ -2826,6 +2826,8 @@ const AGENT_RUN_STATUSES: &[&str] = &["running", "done", "failed", "stopped"];
 /// `store::seal_text`).
 pub const CHAT_TEXT: &str = "chat";
 pub const STEP_TEXT: &str = "step";
+pub const DIGEST_TEXT: &str = "digest";
+pub const DECISION_TEXT: &str = "decision";
 
 const AGENT_RUN_VERDICTS: &[&str] = &["accepted", "changes", "withdrawn"];
 const VERDICT_WITHDRAWN: &str = "withdrawn";

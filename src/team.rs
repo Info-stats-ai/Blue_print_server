@@ -133,7 +133,11 @@ pub async fn rehydrate(state: &AppState, session_id: &str) {
                     eprintln!("team: loading digest for {session_id} failed: {error}");
                     None
                 });
-        if let Some((content, through_id)) = row {
+        if let Some((mut content, through_id)) = row {
+            // Stored sealed with the session's key.
+            if let Ok(mut conn) = state.pool.acquire().await {
+                let _ = crate::store::open_texts(&mut conn, session_id, ws::DIGEST_TEXT, std::iter::once(&mut content)).await;
+            }
             state.hub.set_digest(session_id, content, through_id).await;
         }
     }
@@ -265,13 +269,19 @@ async fn save_digest(state: &AppState, session_id: &str, content: String, throug
     if !state.hub.set_digest(session_id, content.clone(), through_id).await {
         return Ok(false);
     }
+    let sealed = {
+        let mut conn = state.pool.acquire().await.map_err(|error| error.to_string())?;
+        crate::store::seal_text(&mut conn, session_id, ws::DIGEST_TEXT, &content)
+            .await
+            .map_err(|error| error.to_string())?
+    };
     sqlx::query(
         "INSERT INTO session_digests (session_id, content, through_id) VALUES (?, ?, ?) \
          ON CONFLICT(session_id) DO UPDATE SET content = excluded.content, \
          through_id = excluded.through_id, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
     )
     .bind(session_id)
-    .bind(&content)
+    .bind(&sealed)
     .bind(through_id)
     .execute(&state.pool)
     .await
