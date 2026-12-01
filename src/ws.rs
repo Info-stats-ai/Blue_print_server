@@ -3216,18 +3216,22 @@ async fn handle_client_message(
         }
         ClientMessage::ChatSince { chat_id, after_id } => {
             let chat_id = chat_id.unwrap_or_default();
-            match load_chat_since(state, session_id, &chat_id, after_id).await {
-                Ok(messages) => Some(json!({
-                    "type": "chat_since",
-                    "chat_id": chat_id,
-                    "after_id": after_id,
-                    "messages": messages,
-                })),
+            // Always answered, an empty answer when the lookup fails: the
+            // asker holds live messages of this chat until it arrives.
+            let (messages, has_more) = match load_chat_since(state, session_id, &chat_id, after_id).await {
+                Ok(found) => found,
                 Err(error) => {
                     eprintln!("ws: chat_since failed in session {session_id}: {error}");
-                    None
+                    (Vec::new(), false)
                 }
-            }
+            };
+            Some(json!({
+                "type": "chat_since",
+                "chat_id": chat_id,
+                "after_id": after_id,
+                "messages": messages,
+                "has_more": has_more,
+            }))
         }
         ClientMessage::ChatHistory { before_id, limit, chat_id } => {
             let limit = limit.unwrap_or(SNAPSHOT_CHAT_LIMIT).clamp(1, MAX_CHAT_PAGE);
@@ -3799,8 +3803,14 @@ async fn load_chat_page(
 }
 
 /// What was said in one chat after `after_id`, oldest first: what someone
-/// who was disconnected for a moment missed.
-async fn load_chat_since(state: &AppState, session_id: &str, chat_id: &str, after_id: i64) -> anyhow::Result<Vec<ChatMessage>> {
+/// who was disconnected for a moment missed. One page of it, and whether
+/// more follows.
+async fn load_chat_since(
+    state: &AppState,
+    session_id: &str,
+    chat_id: &str,
+    after_id: i64,
+) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
     let mut rows: Vec<ChatMessage> = sqlx::query_as(
         "SELECT id, sender, text, author, chat_id FROM chat_messages \
          WHERE session_id = ? AND chat_id = ? AND id > ? ORDER BY id LIMIT ?",
@@ -3808,12 +3818,14 @@ async fn load_chat_since(state: &AppState, session_id: &str, chat_id: &str, afte
     .bind(session_id)
     .bind(chat_id)
     .bind(after_id)
-    .bind(MAX_CHAT_PAGE)
+    .bind(MAX_CHAT_PAGE + 1)
     .fetch_all(&state.pool)
     .await?;
+    let has_more = rows.len() as i64 > MAX_CHAT_PAGE;
+    rows.truncate(MAX_CHAT_PAGE as usize);
     let mut conn = state.pool.acquire().await?;
     crate::store::open_texts(&mut conn, session_id, CHAT_TEXT, rows.iter_mut().map(|row| &mut row.text)).await?;
-    Ok(rows)
+    Ok((rows, has_more))
 }
 
 /// A line from the team's AI that isn't kept, in the chat it answers.

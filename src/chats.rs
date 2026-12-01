@@ -19,6 +19,10 @@ pub struct Chat {
     pub id: String,
     pub title: String,
     pub created_by: String,
+    /// The newest message in it (0 when it has none): lets someone who
+    /// reconnects tell which chats moved on without them.
+    #[sqlx(default)]
+    pub last_id: i64,
 }
 
 /// A client-made id is kept only if it is short and plain.
@@ -37,7 +41,10 @@ pub fn clean_title(title: &str) -> String {
 /// The session's open chats, oldest first (without "Main").
 pub async fn list(state: &AppState, session_id: &str) -> Vec<Chat> {
     let rows: Result<Vec<Chat>, sqlx::Error> = sqlx::query_as(
-        "SELECT id, title, created_by FROM session_chats WHERE session_id = ? AND closed = 0 ORDER BY created_at, id",
+        "SELECT id, title, created_by, \
+         (SELECT COALESCE(MAX(m.id), 0) FROM chat_messages m \
+          WHERE m.session_id = session_chats.session_id AND m.chat_id = session_chats.id) AS last_id \
+         FROM session_chats WHERE session_id = ? AND closed = 0 ORDER BY created_at, id",
     )
     .bind(session_id)
     .fetch_all(&state.pool)

@@ -147,6 +147,28 @@ async def main():
     since = await a.wait(lambda m: m.get("type") == "chat_since")
     texts = [m["text"] for m in (since or {}).get("messages", [])]
     check("Asking what was said since a message gives just the newer ones", texts == ["said while Alice was away"] and since.get("chat_id") == BOBS, since)
+    check("A short answer says nothing more follows", since.get("has_more") is False, since)
+
+    # The list of chats says how far each one has got, so someone who
+    # reconnects can tell which ones moved on without them.
+    newest = since["messages"][-1]["id"]
+    await b.send({"type": "chat_rename", "id": BOBS, "title": "Checkout redesign"})
+    listed = await a.wait(chats_with(BOBS))
+    known = {chat["id"]: chat.get("last_id") for chat in (listed or {}).get("chats", [])}
+    check("The list of chats tells each one's newest message", known.get(BOBS) == newest, known)
+
+    # Missing more than one answer holds: it comes in pages, in order.
+    for index in range(205):
+        await b.send({"type": "chat", "text": f"line {index}", "chat_id": BOBS})
+    await a.wait(said("line 204"), timeout=30)
+    await a.send({"type": "chat_since", "chat_id": BOBS, "after_id": newest})
+    first_page = await a.wait(lambda m: m.get("type") == "chat_since")
+    got = [m["text"] for m in (first_page or {}).get("messages", [])]
+    check("A long absence comes back a page at a time", len(got) == 200 and first_page.get("has_more") is True and got[0] == "line 0", (len(got), first_page and first_page.get("has_more")))
+    await a.send({"type": "chat_since", "chat_id": BOBS, "after_id": first_page["messages"][-1]["id"]})
+    rest = await a.wait(lambda m: m.get("type") == "chat_since")
+    got = [m["text"] for m in (rest or {}).get("messages", [])]
+    check("The next page finishes it", got == [f"line {index}" for index in range(200, 205)] and rest.get("has_more") is False, got)
 
     # The team's AI answers in the chat it was asked in (no key here, so it
     # answers with an error line: where that lands is what's checked).
@@ -157,6 +179,8 @@ async def main():
     await a.wait(lambda m: m.get("type") == "chats" and all(chat["id"] != BOBS for chat in m["chats"]))
 
     # Everything is still there after a restart.
+    await a.send({"type": "chat", "text": "kept for later", "chat_id": CHAT})
+    await b.wait(said("kept for later"))
     await a.close()
     await b.close()
     server.terminate()
@@ -170,6 +194,10 @@ async def main():
     check("The first chat's history comes with the session", history == ["hello in main", "to nowhere", "after closing"], history)
     closed = [chat["title"] for chat in (snapshot or {}).get("closed_chats", [])]
     check("Closed chats are still offered after a restart", closed == ["Checkout redesign"], closed)
+    await c.send({"type": "chat_history", "before_id": 2**62, "limit": 1, "chat_id": chats[0]["id"]})
+    page = await c.wait(lambda m: m.get("type") == "chat_page")
+    last = [m["id"] for m in (page or {}).get("messages", [])]
+    check("A joining person is told each chat's newest message", last and last == [chats[0].get("last_id")], (last, chats))
     await c.close()
     server.terminate()
     server.wait()
