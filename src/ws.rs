@@ -2678,6 +2678,7 @@ enum ClientMessage {
     // Turns the discussion so far into a task board with an owner per task.
     AssignTasks,
     TaskUpdate { id: String, status: String },
+    TaskAssign { id: String, #[serde(default)] assignee: Option<String> },
     // The files this user's agents hold right now, replacing the last set.
     SetClaims { claims: Vec<FileClaim> },
     // An agent asks for one piece of code before writing it; answered with
@@ -3295,6 +3296,10 @@ async fn handle_client_message(
         },
         ClientMessage::TaskUpdate { id, status } => {
             team::update_task_status(state, session_id, user_id, &id, &status).await;
+            None
+        }
+        ClientMessage::TaskAssign { id, assignee } => {
+            team::assign_task(state, session_id, user_id, &id, assignee.as_deref()).await;
             None
         }
         ClientMessage::AgentActivity {

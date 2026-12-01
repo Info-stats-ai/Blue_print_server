@@ -719,9 +719,63 @@ pub async fn update_task_status(state: &AppState, session_id: &str, user_id: &st
         .await;
 }
 
+/// Who may hand a task to whom: whoever leads (everyone, without a leader)
+/// may move any task; a task's owner may hand it on; anyone may pick up a
+/// task nobody has.
+fn may_assign(leads: bool, user_id: &str, current: Option<&str>, to: Option<&str>) -> bool {
+    leads || current == Some(user_id) || (current.is_none() && to == Some(user_id))
+}
+
+/// Gives a task to a session member, or to nobody. The task keeps its
+/// status, so work already started isn't lost.
+pub async fn assign_task(state: &AppState, session_id: &str, user_id: &str, task_id: &str, assignee: Option<&str>) {
+    if let Some(assignee) = assignee
+        && !ws::member_display_names(state, session_id).await.contains_key(assignee)
+    {
+        return;
+    }
+    let leads = may_lead(state, session_id, user_id).await;
+    let updated = state
+        .hub
+        .update_tasks(session_id, |board| {
+            let task = board.tasks.iter_mut().find(|task| task.id == task_id)?;
+            if !may_assign(leads, user_id, task.assignee.as_deref(), assignee) || task.assignee.as_deref() == assignee {
+                return None;
+            }
+            task.assignee = assignee.map(str::to_string);
+            task.updated_by = Some(user_id.to_string());
+            Some(())
+        })
+        .await;
+    let Some((Some(()), board)) = updated else {
+        return;
+    };
+    if let Err(error) = persist_board(state, session_id, &board).await {
+        eprintln!("team: storing task assignment in {session_id} failed: {error}");
+    }
+    state
+        .hub
+        .broadcast(session_id, &json!({"type": "task_board", "board": board}))
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_moves_only_when_the_person_may_move_it() {
+        // A leader moves anything; so does everyone when nobody leads.
+        assert!(may_assign(true, "u-alice", Some("u-bob"), Some("u-carol")));
+        // An owner hands their own task on, or drops it.
+        assert!(may_assign(false, "u-bob", Some("u-bob"), Some("u-carol")));
+        assert!(may_assign(false, "u-bob", Some("u-bob"), None));
+        // Anyone picks up a task nobody has, for themselves only.
+        assert!(may_assign(false, "u-carol", None, Some("u-carol")));
+        assert!(!may_assign(false, "u-carol", None, Some("u-bob")));
+        // Nobody else takes a teammate's task.
+        assert!(!may_assign(false, "u-carol", Some("u-bob"), Some("u-carol")));
+    }
 
     #[test]
     fn a_flagged_summary_is_rewritten_with_the_correction_only() {
