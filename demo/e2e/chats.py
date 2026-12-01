@@ -125,6 +125,37 @@ async def main():
     late = await b.wait(said("after closing"))
     check("A message to a closed chat goes to the first chat", late is not None and "chat_id" not in late, late)
 
+    # A closed chat is offered for reopening, and comes back whole.
+    check("The closed chat is listed as closed", gone is not None and [chat["id"] for chat in gone.get("closed", [])] == [BOBS], gone)
+    await a.send({"type": "chat_reopen", "id": CHAT})
+    refused = await a.wait(lambda m: m.get("type") == "chat_refused")
+    check("An open chat can't be reopened", refused is not None and "isn't closed" in refused.get("reason", ""), refused)
+    await b.send({"type": "chat_reopen", "id": BOBS})
+    back = await a.wait(chats_with(BOBS, "Checkout redesign"))
+    check("Bob reopens the chat he started, and everyone sees it back", back is not None and back.get("closed") == [], back)
+    await b.wait(chats_with(BOBS))
+    await a.send({"type": "chat_history", "before_id": 2**62, "limit": 50, "chat_id": BOBS})
+    page = await a.wait(lambda m: m.get("type") == "chat_page")
+    texts = [m["text"] for m in (page or {}).get("messages", [])]
+    check("The reopened chat still has what was said in it", texts == ["about the checkout", "an AI answer here"], page)
+
+    # After a short disconnect, a chat can be topped up from where it stopped.
+    last_id = page["messages"][-1]["id"]
+    await b.send({"type": "chat", "text": "said while Alice was away", "chat_id": BOBS})
+    await a.wait(said("said while Alice was away"))
+    await a.send({"type": "chat_since", "chat_id": BOBS, "after_id": last_id})
+    since = await a.wait(lambda m: m.get("type") == "chat_since")
+    texts = [m["text"] for m in (since or {}).get("messages", [])]
+    check("Asking what was said since a message gives just the newer ones", texts == ["said while Alice was away"] and since.get("chat_id") == BOBS, since)
+
+    # The team's AI answers in the chat it was asked in (no key here, so it
+    # answers with an error line: where that lands is what's checked).
+    await b.send({"type": "chat", "text": "@agent what is left to do?", "chat_id": BOBS})
+    answer = await a.wait(lambda m: m.get("type") == "chat" and m.get("sender") == "agent", timeout=8)
+    check("The team's AI answers in the chat it was asked in", answer is not None and answer.get("chat_id") == BOBS, answer)
+    await b.send({"type": "chat_close", "id": BOBS})
+    await a.wait(lambda m: m.get("type") == "chats" and all(chat["id"] != BOBS for chat in m["chats"]))
+
     # Everything is still there after a restart.
     await a.close()
     await b.close()
@@ -137,6 +168,8 @@ async def main():
     check("After a restart the open chat is still listed, by name", [chat["title"] for chat in chats] == ["Alice's chat"], chats)
     history = [m["text"] for m in (snapshot or {}).get("chat_history", [])]
     check("The first chat's history comes with the session", history == ["hello in main", "to nowhere", "after closing"], history)
+    closed = [chat["title"] for chat in (snapshot or {}).get("closed_chats", [])]
+    check("Closed chats are still offered after a restart", closed == ["Checkout redesign"], closed)
     await c.close()
     server.terminate()
     server.wait()

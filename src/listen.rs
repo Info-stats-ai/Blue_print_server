@@ -169,7 +169,7 @@ pub async fn is_on(pool: &sqlx::SqlitePool, session_id: &str) -> bool {
 /// Called after every human team message in a session that has the
 /// listening agent on. Coalesces bursts: one decision runs at a time, and
 /// messages that arrive meanwhile are considered together in one more run.
-pub async fn on_team_message(state: AppState, session_id: String, text: String) {
+pub async fn on_team_message(state: AppState, session_id: String, chat_id: String, text: String) {
     if !worth_considering(&text) || !is_on(&state.pool, &session_id).await {
         return;
     }
@@ -177,14 +177,14 @@ pub async fn on_team_message(state: AppState, session_id: String, text: String) 
         return;
     }
     loop {
-        consider(&state, &session_id).await;
+        consider(&state, &session_id, &chat_id).await;
         if !state.hub.finish_job(&session_id, "listen").await || !state.hub.try_start_job(&session_id, "listen").await {
             break;
         }
     }
 }
 
-async fn consider(state: &AppState, session_id: &str) {
+async fn consider(state: &AppState, session_id: &str, chat_id: &str) {
     if !state.hub.ai_budget.has_room(session_id) {
         return;
     }
@@ -196,7 +196,7 @@ async fn consider(state: &AppState, session_id: &str) {
         Some(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
         Some(_) => {}
     }
-    let history = state.hub.recent_chat_history(session_id, HISTORY).await;
+    let history = state.hub.recent_chat_history_in(session_id, chat_id, HISTORY).await;
     // Nothing new since the agent last spoke.
     if history.last().is_none_or(|message| message.sender == ws::AGENT_USER_ID) {
         return;
@@ -224,20 +224,21 @@ async fn consider(state: &AppState, session_id: &str) {
         Decision::Pass => {}
         Decision::Reply { text } => {
             state.listen_limits.note_spoke(session_id, Instant::now());
-            agent::broadcast_agent_reply(state, session_id, text).await;
+            agent::reply_in(state, session_id, chat_id, text).await;
         }
         Decision::Reference { text } => {
             let now = Instant::now();
             state.listen_limits.note_spoke(session_id, now);
             if state.listen_limits.take_reference_turn(session_id, now) {
-                agent::broadcast_agent_reply(state, session_id, format!("{text} Writing it into the shared reference now."))
+                agent::reply_in(state, session_id, chat_id, format!("{text} Writing it into the shared reference now."))
                     .await;
-                tokio::spawn(agent::run_blueprint_job(state.clone(), session_id.to_string()));
+                tokio::spawn(agent::run_blueprint_job(state.clone(), session_id.to_string(), chat_id.to_string()));
             } else {
                 // Rewritten recently: say it, and leave the file to "@agent blueprint".
-                agent::broadcast_agent_reply(
+                agent::reply_in(
                     state,
                     session_id,
+                    chat_id,
                     format!("{text} (The reference was just updated; write \"@agent blueprint\" to refresh it again.)"),
                 )
                 .await;

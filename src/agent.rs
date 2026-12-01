@@ -147,15 +147,13 @@ pub(crate) fn model_or_fallback() -> String {
 /// calls the Anthropic API, and broadcasts the reply as a chat message from
 /// AGENT_USER_ID. Runs as its own tokio task so it never blocks a socket's
 /// receive loop; any failure is reported into the chat instead of panicking.
-pub async fn handle_mention(state: AppState, session_id: String) {
+pub async fn handle_mention(state: AppState, session_id: String, chat_id: String) {
     if !state.hub.ai_budget.has_room(&session_id) {
-        broadcast_agent_reply(&state, &session_id, BUDGET_REACHED.to_string()).await;
+        reply_in(&state, &session_id, &chat_id, BUDGET_REACHED.to_string()).await;
         return;
     }
-    let history = state
-        .hub
-        .recent_chat_history(&session_id, HISTORY_WINDOW)
-        .await;
+    // What was said in the chat it was asked in, not the whole session's.
+    let history = state.hub.recent_chat_history_in(&session_id, &chat_id, HISTORY_WINDOW).await;
     let names = ws::member_display_names(&state, &session_id).await;
     let messages = build_messages(&history, &names);
     if messages.is_empty() {
@@ -187,7 +185,7 @@ pub async fn handle_mention(state: AppState, session_id: String) {
         }
     };
 
-    broadcast_agent_reply(&state, &session_id, text).await;
+    reply_in(&state, &session_id, &chat_id, text).await;
 }
 
 /// Single-flight wrapper around `handle_blueprint_request`: with 50 people in
@@ -196,14 +194,14 @@ pub async fn handle_mention(state: AppState, session_id: String) {
 /// racing to overwrite the same shared blueprint. This ensures only one job
 /// runs per session at a time; triggers that arrive while it's running are
 /// coalesced into exactly one more run afterward, not one each.
-pub async fn run_blueprint_job(state: AppState, session_id: String) {
+pub async fn run_blueprint_job(state: AppState, session_id: String, chat_id: String) {
     if !state.hub.try_start_blueprint_job(&session_id).await {
         // A job is already running for this session; the trigger has been
         // recorded and will cause one rerun after the current job finishes.
         return;
     }
     loop {
-        handle_blueprint_request(state.clone(), session_id.clone()).await;
+        handle_blueprint_request(state.clone(), session_id.clone(), chat_id.clone()).await;
         if !state.hub.finish_blueprint_job(&session_id).await {
             break;
         }
@@ -219,9 +217,9 @@ pub async fn run_blueprint_job(state: AppState, session_id: String) {
 /// planning conversation into a blueprint.md, stores it as the session's
 /// blueprint, broadcasts the update, and posts a short confirmation to chat.
 /// One LLM call; any failure is reported into chat instead of panicking.
-pub async fn handle_blueprint_request(state: AppState, session_id: String) {
+pub async fn handle_blueprint_request(state: AppState, session_id: String, chat_id: String) {
     if !state.hub.ai_budget.has_room(&session_id) {
-        broadcast_agent_reply(&state, &session_id, BUDGET_REACHED.to_string()).await;
+        reply_in(&state, &session_id, &chat_id, BUDGET_REACHED.to_string()).await;
         return;
     }
     let history = state
@@ -288,11 +286,11 @@ pub async fn handle_blueprint_request(state: AppState, session_id: String) {
                     &json!({"type": "blueprint_update", "content": content}),
                 )
                 .await;
-            broadcast_agent_reply(&state, &session_id, "Reference updated.".to_string()).await;
+            reply_in(&state, &session_id, &chat_id, "Reference updated.".to_string()).await;
         }
         Err(reason) => {
             eprintln!("agent: blueprint generation API error in session {session_id}: {reason}");
-            broadcast_agent_reply(&state, &session_id, format!("(agent error: {reason})"))
+            reply_in(&state, &session_id, &chat_id, format!("(agent error: {reason})"))
                 .await;
         }
     }
@@ -301,12 +299,12 @@ pub async fn handle_blueprint_request(state: AppState, session_id: String) {
 /// Single-flight wrapper around `handle_triage_request` — same reasoning
 /// as `run_blueprint_job`: an owner mashing the triage trigger shouldn't
 /// spawn concurrent reviews racing to post their own report.
-pub async fn run_triage_job(state: AppState, session_id: String) {
+pub async fn run_triage_job(state: AppState, session_id: String, chat_id: String) {
     if !state.hub.try_start_triage_job(&session_id).await {
         return;
     }
     loop {
-        handle_triage_request(state.clone(), session_id.clone()).await;
+        handle_triage_request(state.clone(), session_id.clone(), chat_id.clone()).await;
         if !state.hub.finish_triage_job(&session_id).await {
             break;
         }
@@ -324,16 +322,17 @@ pub async fn run_triage_job(state: AppState, session_id: String) {
 /// reference and never auto-applied anywhere — the whole point is
 /// surfacing what needs a human's judgment, not replacing that judgment.
 /// One LLM call; any failure is reported into chat instead of panicking.
-pub async fn handle_triage_request(state: AppState, session_id: String) {
+pub async fn handle_triage_request(state: AppState, session_id: String, chat_id: String) {
     if !state.hub.ai_budget.has_room(&session_id) {
-        broadcast_agent_reply(&state, &session_id, BUDGET_REACHED.to_string()).await;
+        reply_in(&state, &session_id, &chat_id, BUDGET_REACHED.to_string()).await;
         return;
     }
     let all_files = state.hub.get_all_files(&session_id).await;
     if all_files.is_empty() {
-        broadcast_agent_reply(
+        reply_in(
             &state,
             &session_id,
+            &chat_id,
             "Nothing synced yet to triage.".to_string(),
         )
         .await;
@@ -374,25 +373,27 @@ pub async fn handle_triage_request(state: AppState, session_id: String) {
                 eprintln!(
                     "agent: failed to store triage plan for session {session_id}: {error}"
                 );
-                broadcast_agent_reply(
+                reply_in(
                     &state,
                     &session_id,
+                    &chat_id,
                     "Triage ran, but saving the report failed.".to_string(),
                 )
                 .await;
                 return;
             }
             let noun = if flagged_count == 1 { "file" } else { "files" };
-            broadcast_agent_reply(
+            reply_in(
                 &state,
                 &session_id,
+                &chat_id,
                 format!("Triage report posted — {flagged_count} {noun} flagged for review."),
             )
             .await;
         }
         Err(reason) => {
             eprintln!("agent: triage API error in session {session_id}: {reason}");
-            broadcast_agent_reply(&state, &session_id, format!("(agent error: {reason})"))
+            reply_in(&state, &session_id, &chat_id, format!("(agent error: {reason})"))
                 .await;
         }
     }
@@ -776,6 +777,11 @@ pub(crate) async fn pending_plan_text(state: &AppState, session_id: &str) -> Str
 
 pub(crate) async fn broadcast_agent_reply(state: &AppState, session_id: &str, text: String) {
     ws::post_chat(state, session_id, ws::AGENT_USER_ID, text, None).await;
+}
+
+/// The same, in the chat the AI was asked in ("" is the first one).
+pub(crate) async fn reply_in(state: &AppState, session_id: &str, chat_id: &str, text: String) {
+    ws::post_chat_in(state, session_id, chat_id, ws::AGENT_USER_ID, text, None).await;
 }
 
 /// Maps history into Anthropic's alternating user/assistant turns, prefixing

@@ -1067,6 +1067,19 @@ impl Hub {
         }
     }
 
+    /// The same, for one chat of the session ("" is the first one).
+    pub async fn recent_chat_history_in(&self, session_id: &str, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
+        let map = self.inner.read().await;
+        map.get(session_id)
+            .map(|channel| {
+                let mut recent: Vec<ChatMessage> =
+                    channel.history.iter().rev().filter(|message| message.chat_id == chat_id).take(limit).cloned().collect();
+                recent.reverse();
+                recent
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns up to the last `limit` chat messages for the session, oldest first.
     pub async fn recent_chat_history(&self, session_id: &str, limit: usize) -> Vec<ChatMessage> {
         let map = self.inner.read().await;
@@ -2353,6 +2366,7 @@ async fn handle_socket(
         "agent_listens": agent_listens,
         "invite_token": invite_token,
         "chats": crate::chats::list(&state, &session_id).await,
+        "closed_chats": crate::chats::closed(&state, &session_id).await,
         "join_code": crate::handlers::ensure_join_code(&state.pool, &session_id).await,
         "type": "snapshot",
         "features": SERVER_FEATURES,
@@ -2600,6 +2614,13 @@ enum ClientMessage {
     ChatNew { id: String, #[serde(default)] title: String },
     ChatRename { id: String, title: String },
     ChatClose { id: String },
+    ChatReopen { id: String },
+    // After a reconnect: what was said in one chat since `after_id`.
+    ChatSince {
+        #[serde(default)]
+        chat_id: Option<String>,
+        after_id: i64,
+    },
     // Someone joining (or rejoining) catches up on the files the team
     // synced while they weren't connected.
     FilesRequest,
@@ -3185,6 +3206,29 @@ async fn handle_client_message(
                 "content": content,
             }))
         }
+        ClientMessage::ChatReopen { id } => {
+            let owner = is_session_owner(state, session_id, user_id).await;
+            match crate::chats::reopen(state, session_id, user_id, owner, &id).await {
+                Ok(()) => crate::chats::broadcast(state, session_id).await,
+                Err(reason) => return Some(json!({"type": "chat_refused", "id": id, "reason": reason})),
+            }
+            None
+        }
+        ClientMessage::ChatSince { chat_id, after_id } => {
+            let chat_id = chat_id.unwrap_or_default();
+            match load_chat_since(state, session_id, &chat_id, after_id).await {
+                Ok(messages) => Some(json!({
+                    "type": "chat_since",
+                    "chat_id": chat_id,
+                    "after_id": after_id,
+                    "messages": messages,
+                })),
+                Err(error) => {
+                    eprintln!("ws: chat_since failed in session {session_id}: {error}");
+                    None
+                }
+            }
+        }
         ClientMessage::ChatHistory { before_id, limit, chat_id } => {
             let limit = limit.unwrap_or(SNAPSHOT_CHAT_LIMIT).clamp(1, MAX_CHAT_PAGE);
             let chat_id = chat_id.unwrap_or_default();
@@ -3754,6 +3798,33 @@ async fn load_chat_page(
     Ok((rows, has_more))
 }
 
+/// What was said in one chat after `after_id`, oldest first: what someone
+/// who was disconnected for a moment missed.
+async fn load_chat_since(state: &AppState, session_id: &str, chat_id: &str, after_id: i64) -> anyhow::Result<Vec<ChatMessage>> {
+    let mut rows: Vec<ChatMessage> = sqlx::query_as(
+        "SELECT id, sender, text, author, chat_id FROM chat_messages \
+         WHERE session_id = ? AND chat_id = ? AND id > ? ORDER BY id LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(chat_id)
+    .bind(after_id)
+    .bind(MAX_CHAT_PAGE)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut conn = state.pool.acquire().await?;
+    crate::store::open_texts(&mut conn, session_id, CHAT_TEXT, rows.iter_mut().map(|row| &mut row.text)).await?;
+    Ok(rows)
+}
+
+/// A line from the team's AI that isn't kept, in the chat it answers.
+fn agent_notice(chat_id: &str, text: &str) -> serde_json::Value {
+    let mut payload = json!({"type": "chat", "sender": AGENT_USER_ID, "text": text});
+    if !chat_id.is_empty() {
+        payload["chat_id"] = json!(chat_id);
+    }
+    payload
+}
+
 /// Stores a chat message durably, adds it to the in-memory window agents
 /// read from, and broadcasts it to the session. Every chat message the
 /// server sends goes through here, so the stored history is complete.
@@ -3853,19 +3924,19 @@ async fn handle_chat_message(
                 .hub
                 .broadcast(
                     session_id,
-                    &json!({
-                        "type": "chat",
-                        "sender": AGENT_USER_ID,
-                        "text": "Only the session owner can regenerate the reference from chat. Use the Generate Reference button to propose one with your own key for the owner to approve.",
-                    }),
+                    &agent_notice(
+                        chat_id,
+                        "Only the session owner can regenerate the reference from chat. Use the Generate Reference button to propose one with your own key for the owner to approve.",
+                    ),
                 )
                 .await;
             return;
         }
         let state = state.clone();
         let session_id = session_id.to_string();
+        let chat_id = chat_id.to_string();
         tokio::spawn(async move {
-            agent::run_blueprint_job(state, session_id).await;
+            agent::run_blueprint_job(state, session_id, chat_id).await;
         });
     } else if lowered.contains("@agent triage") {
         // Triage reviews every synced file in the session at once (not
@@ -3879,27 +3950,22 @@ async fn handle_chat_message(
         if !is_session_owner(state, session_id, user_id).await {
             state
                 .hub
-                .broadcast(
-                    session_id,
-                    &json!({
-                        "type": "chat",
-                        "sender": AGENT_USER_ID,
-                        "text": "Only the session owner can run a triage review.",
-                    }),
-                )
+                .broadcast(session_id, &agent_notice(chat_id, "Only the session owner can run a triage review."))
                 .await;
             return;
         }
         let state = state.clone();
         let session_id = session_id.to_string();
+        let chat_id = chat_id.to_string();
         tokio::spawn(async move {
-            agent::run_triage_job(state, session_id).await;
+            agent::run_triage_job(state, session_id, chat_id).await;
         });
     } else if lowered.contains("@agent") && !local_agent {
         let state = state.clone();
         let session_id = session_id.to_string();
+        let chat_id = chat_id.to_string();
         tokio::spawn(async move {
-            agent::handle_mention(state, session_id).await;
+            agent::handle_mention(state, session_id, chat_id).await;
         });
     } else if !lowered.contains("@agent") {
         // Plain team chat: the listening agent (if the owner turned it on)
@@ -3907,6 +3973,7 @@ async fn handle_chat_message(
         tokio::spawn(crate::listen::on_team_message(
             state.clone(),
             session_id.to_string(),
+            chat_id.to_string(),
             message.text.clone(),
         ));
     }
