@@ -197,11 +197,12 @@ async def main():
     late = Peer("bob4", bob["token"], session)
     snapshot = await late.connect()
     check("Decisions come in the snapshot", [d["text"][:9] for d in snapshot.get("decisions", [])] == ["Fines are"], snapshot.get("decisions"))
-    await late.close()
-    await again.send({"type": "unpin_decision", "id": decided["decisions"][0]["id"]})
-    cleared = await again.wait(lambda m: m.get("type") == "decisions" and m["decisions"] == [])
+    # Bob joining again moved his session to this connection (one place per
+    # person), so the unpin goes from here.
+    await late.send({"type": "unpin_decision", "id": decided["decisions"][0]["id"]})
+    cleared = await late.wait(lambda m: m.get("type") == "decisions" and m["decisions"] == [])
     check("Unpinning removes it", cleared is not None)
-    await again.close()
+    await late.close()
     server.terminate()
     print(f"\n{'ALL PASSED' if not failures else str(len(failures)) + ' FAILED'}  (state in {STATE})")
     sys.exit(1 if failures else 0)
