@@ -314,6 +314,85 @@ pub fn invite_code(session_id: &str, invite_token: Option<&str>) -> String {
     }
 }
 
+/// Letters and digits that can't be mistaken for each other when read out
+/// or typed (no I, L, O, 0 or 1).
+const JOIN_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const JOIN_CODE_LENGTH: usize = 10;
+
+fn new_join_code() -> String {
+    let random = Uuid::new_v4();
+    random.as_bytes()[..JOIN_CODE_LENGTH]
+        .iter()
+        .map(|byte| JOIN_CODE_ALPHABET[*byte as usize % JOIN_CODE_ALPHABET.len()] as char)
+        .collect()
+}
+
+/// A typed code as stored: upper case, without the dash or spaces. `None`
+/// for anything that can't be a join code.
+pub fn normalize_join_code(typed: &str) -> Option<String> {
+    let code: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_uppercase()).collect();
+    (code.len() == JOIN_CODE_LENGTH && code.bytes().all(|byte| JOIN_CODE_ALPHABET.contains(&byte))).then_some(code)
+}
+
+/// How a join code is shown: two groups of five, "K7QF3-MXP2A".
+pub fn shown_join_code(code: &str) -> String {
+    match code.len() {
+        JOIN_CODE_LENGTH => format!("{}-{}", &code[..5], &code[5..]),
+        _ => code.to_string(),
+    }
+}
+
+/// The session's short join code, made the first time it's asked for.
+pub async fn ensure_join_code(pool: &sqlx::SqlitePool, session_id: &str) -> Option<String> {
+    let existing: Option<String> = sqlx::query_scalar("SELECT join_code FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .ok()?
+        .flatten();
+    if existing.is_some() {
+        return existing.as_deref().map(shown_join_code);
+    }
+    // A clash with another session's code is all but impossible; try again
+    // rather than fail if it happens.
+    for _ in 0..4 {
+        let code = new_join_code();
+        let stored = sqlx::query("UPDATE sessions SET join_code = ? WHERE id = ? AND join_code IS NULL")
+            .bind(&code)
+            .bind(session_id)
+            .execute(pool)
+            .await;
+        if stored.is_ok() {
+            let now: Option<String> = sqlx::query_scalar("SELECT join_code FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(pool)
+                .await
+                .ok()?
+                .flatten();
+            return now.as_deref().map(shown_join_code);
+        }
+    }
+    None
+}
+
+/// Turns a short join code into the invite it stands for. An unknown code
+/// gets the same answer as a malformed one.
+pub async fn resolve_join_code(
+    State(state): State<AppState>,
+    Extension(AuthUser(_user_id)): Extension<AuthUser>,
+    Path(code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let not_found = || AppError::NotFound("that join code isn't valid".into());
+    let code = normalize_join_code(&code).ok_or_else(not_found)?;
+    let session: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, invite_token FROM sessions WHERE join_code = ?")
+            .bind(&code)
+            .fetch_optional(&state.pool)
+            .await?;
+    let (session_id, invite_token) = session.ok_or_else(not_found)?;
+    Ok(Json(serde_json::json!({ "invite": invite_code(&session_id, invite_token.as_deref()) })))
+}
+
 fn invite_matches(expected: Option<&str>, offered: Option<&str>) -> bool {
     let (Some(expected), Some(offered)) = (expected, offered) else {
         return false;
@@ -832,6 +911,13 @@ mod invite_tests {
         assert!(!invite_matches(Some("abc123"), None));
         assert!(!invite_matches(None, Some("abc123")));
         assert_eq!(invite_code("id", Some("secret")), "id.secret");
+        // A join code is ten clear characters, however it's typed.
+        let code = new_join_code();
+        assert_eq!(code.len(), 10);
+        assert_eq!(normalize_join_code(&shown_join_code(&code).to_lowercase()), Some(code.clone()));
+        assert_eq!(normalize_join_code("k7qf3 mxp2a"), Some("K7QF3MXP2A".to_string()));
+        assert_eq!(normalize_join_code("K7QF3-MXP2"), None, "too short");
+        assert_eq!(normalize_join_code("K7QF3-MXP2O"), None, "O isn't used");
     }
 
     #[tokio::test]

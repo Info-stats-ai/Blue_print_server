@@ -2352,6 +2352,7 @@ async fn handle_socket(
         "github_repo": github_repo,
         "agent_listens": agent_listens,
         "invite_token": invite_token,
+        "join_code": crate::handlers::ensure_join_code(&state.pool, &session_id).await,
         "type": "snapshot",
         "features": SERVER_FEATURES,
         "main_branch": branch_map.0,

@@ -211,6 +211,7 @@ async fn main() {
             post(handlers::create_session).get(handlers::list_sessions),
         )
         .route("/sessions/{id}/join", post(handlers::join_session))
+        .route("/join-codes/{code}", post(handlers::resolve_join_code))
         .route("/sessions/{id}/invite", post(handlers::invite_to_session))
         .route("/sessions/{id}/join-requests/{user_id}", put(handlers::answer_join_request))
         .route("/sessions/{id}/memory", get(memory::search_handler))
