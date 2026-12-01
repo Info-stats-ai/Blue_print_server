@@ -336,8 +336,8 @@ mod tests {
     #[test]
     fn the_transcript_names_people() {
         let history = vec![
-            ChatMessage { id: 1, sender: "u1".into(), text: "hi".into(), author: None },
-            ChatMessage { id: 2, sender: ws::AGENT_USER_ID.into(), text: "hello".into(), author: None },
+            ChatMessage { id: 1, sender: "u1".into(), text: "hi".into(), author: None, ..Default::default() },
+            ChatMessage { id: 2, sender: ws::AGENT_USER_ID.into(), text: "hello".into(), author: None, ..Default::default() },
         ];
         let names = HashMap::from([("u1".to_string(), "alice".to_string())]);
         let text = transcript(&history, &names);

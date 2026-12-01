@@ -2262,7 +2262,7 @@ async fn handle_socket(
     // Phase 7 resume: a reconnecting client needs its files/chat history
     // back, not just contracts/intents/blueprint — those three were already
     // covered, but files and chat were previously dropped on reconnect.
-    let (chat_history, has_more_history) = match load_chat_page(&state, &session_id, None, SNAPSHOT_CHAT_LIMIT).await {
+    let (chat_history, has_more_history) = match load_chat_page(&state, &session_id, "", None, SNAPSHOT_CHAT_LIMIT).await {
         Ok(page) => page,
         Err(error) => {
             eprintln!("ws: loading chat history for {session_id} failed: {error}");
@@ -2352,6 +2352,7 @@ async fn handle_socket(
         "github_repo": github_repo,
         "agent_listens": agent_listens,
         "invite_token": invite_token,
+        "chats": crate::chats::list(&state, &session_id).await,
         "join_code": crate::handlers::ensure_join_code(&state.pool, &session_id).await,
         "type": "snapshot",
         "features": SERVER_FEATURES,
@@ -2591,7 +2592,14 @@ enum ClientMessage {
         // server shouldn't also answer it.
         #[serde(default)]
         local_agent: bool,
+        // Which chat of the session it's said in; none for the first one.
+        #[serde(default)]
+        chat_id: Option<String>,
     },
+    // Chats inside the session (see `chats`): start one, name it, close it.
+    ChatNew { id: String, #[serde(default)] title: String },
+    ChatRename { id: String, title: String },
+    ChatClose { id: String },
     // Someone joining (or rejoining) catches up on the files the team
     // synced while they weren't connected.
     FilesRequest,
@@ -2607,7 +2615,7 @@ enum ClientMessage {
     },
     // A model reply generated on one client (with that user's own key),
     // relayed so the whole session sees one conversation.
-    AiReply { label: String, text: String },
+    AiReply { label: String, text: String, #[serde(default)] chat_id: Option<String> },
     // Clients still send a `sender` field; it's ignored (unknown fields are
     // skipped) because the server stamps the authenticated user instead.
     FileOpen { path: String },
@@ -2675,6 +2683,8 @@ enum ClientMessage {
         before_id: i64,
         #[serde(default)]
         limit: Option<i64>,
+        #[serde(default)]
+        chat_id: Option<String>,
     },
     // Turns the discussion so far into a task board with an owner per task.
     AssignTasks,
@@ -3027,15 +3037,39 @@ async fn handle_client_message(
     };
 
     match message {
-        ClientMessage::Chat { text, local_agent } => {
+        ClientMessage::Chat { text, local_agent, chat_id } => {
             let text = crate::guard::clean_chat(&text);
             if !text.is_empty() {
-                handle_chat_message(state, session_id, user_id, text, local_agent).await;
+                let chat_id = crate::chats::known(state, session_id, chat_id).await;
+                handle_chat_message(state, session_id, user_id, text, local_agent, &chat_id).await;
             }
             None
         }
-        ClientMessage::AiReply { label, text } => {
-            handle_ai_reply(state, session_id, user_id, label, crate::guard::clean_chat(&text)).await;
+        ClientMessage::AiReply { label, text, chat_id } => {
+            let chat_id = crate::chats::known(state, session_id, chat_id).await;
+            handle_ai_reply(state, session_id, user_id, label, crate::guard::clean_chat(&text), &chat_id).await;
+            None
+        }
+        ClientMessage::ChatNew { id, title } => {
+            match crate::chats::create(state, session_id, user_id, &id, &title).await {
+                Ok(()) => crate::chats::broadcast(state, session_id).await,
+                Err(reason) => return Some(json!({"type": "chat_refused", "id": id, "reason": reason})),
+            }
+            None
+        }
+        ClientMessage::ChatRename { id, title } => {
+            match crate::chats::rename(state, session_id, &id, &title).await {
+                Ok(()) => crate::chats::broadcast(state, session_id).await,
+                Err(reason) => return Some(json!({"type": "chat_refused", "id": id, "reason": reason})),
+            }
+            None
+        }
+        ClientMessage::ChatClose { id } => {
+            let owner = is_session_owner(state, session_id, user_id).await;
+            match crate::chats::close(state, session_id, user_id, owner, &id).await {
+                Ok(()) => crate::chats::broadcast(state, session_id).await,
+                Err(reason) => return Some(json!({"type": "chat_refused", "id": id, "reason": reason})),
+            }
             None
         }
         // The payload's `sender` is ignored in favor of the authenticated
@@ -3151,11 +3185,13 @@ async fn handle_client_message(
                 "content": content,
             }))
         }
-        ClientMessage::ChatHistory { before_id, limit } => {
+        ClientMessage::ChatHistory { before_id, limit, chat_id } => {
             let limit = limit.unwrap_or(SNAPSHOT_CHAT_LIMIT).clamp(1, MAX_CHAT_PAGE);
-            match load_chat_page(state, session_id, Some(before_id), limit).await {
+            let chat_id = chat_id.unwrap_or_default();
+            match load_chat_page(state, session_id, &chat_id, Some(before_id), limit).await {
                 Ok((messages, has_more)) => Some(json!({
                     "type": "chat_page",
+                    "chat_id": chat_id,
                     "before_id": before_id,
                     "messages": messages,
                     "has_more": has_more,
@@ -3696,14 +3732,16 @@ async fn is_session_owner(state: &AppState, session_id: &str, user_id: &str) -> 
 async fn load_chat_page(
     state: &AppState,
     session_id: &str,
+    chat_id: &str,
     before_id: Option<i64>,
     limit: i64,
 ) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
     let mut rows: Vec<ChatMessage> = sqlx::query_as(
-        "SELECT id, sender, text, author FROM chat_messages \
-         WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, sender, text, author, chat_id FROM chat_messages \
+         WHERE session_id = ? AND chat_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
     )
     .bind(session_id)
+    .bind(chat_id)
     .bind(before_id.unwrap_or(i64::MAX))
     .bind(limit + 1)
     .fetch_all(&state.pool)
@@ -3726,6 +3764,18 @@ pub async fn post_chat(
     text: String,
     author: Option<String>,
 ) -> ChatMessage {
+    post_chat_in(state, session_id, "", sender, text, author).await
+}
+
+/// The same, in one chat of the session ("" is the first one).
+pub async fn post_chat_in(
+    state: &AppState,
+    session_id: &str,
+    chat_id: &str,
+    sender: &str,
+    text: String,
+    author: Option<String>,
+) -> ChatMessage {
     let chat_lock = state.hub.chat_lock(session_id);
     let ordering = chat_lock.lock().await;
     // Stored sealed with the session's key; everyone in the session still
@@ -3734,9 +3784,10 @@ pub async fn post_chat(
         let mut conn = state.pool.acquire().await?;
         let sealed = crate::store::seal_text(&mut conn, session_id, CHAT_TEXT, &text).await?;
         sqlx::query_scalar::<_, i64>(
-            "INSERT INTO chat_messages (session_id, sender, author, text) VALUES (?, ?, ?, ?) RETURNING id",
+            "INSERT INTO chat_messages (session_id, chat_id, sender, author, text) VALUES (?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(session_id)
+        .bind(chat_id)
         .bind(sender)
         .bind(&author)
         .bind(&sealed)
@@ -3753,12 +3804,16 @@ pub async fn post_chat(
         sender: sender.to_string(),
         text,
         author,
+        chat_id: chat_id.to_string(),
     };
     state
         .hub
         .push_chat_message(session_id, message.clone())
         .await;
     let mut payload = json!({"type": "chat", "id": message.id, "sender": message.sender, "text": message.text});
+    if !chat_id.is_empty() {
+        payload["chat_id"] = json!(chat_id);
+    }
     if let Some(author) = &message.author {
         payload["author"] = json!(author);
     }
@@ -3774,8 +3829,9 @@ async fn handle_chat_message(
     user_id: &str,
     text: String,
     local_agent: bool,
+    chat_id: &str,
 ) {
-    let message = post_chat(state, session_id, user_id, text, None).await;
+    let message = post_chat_in(state, session_id, chat_id, user_id, text, None).await;
 
     // Never let the agent's own messages re-trigger it. "@agent blueprint"
     // generates/replaces the shared blueprint; any other "@agent" mention is
@@ -3867,11 +3923,11 @@ async fn handle_chat_message(
 /// Only the client's own fixed AI labels are accepted as the sender, so a
 /// peer can't use this path to post chat under an arbitrary name. `author`
 /// lets the asking client skip the echo of a reply it already shows.
-async fn handle_ai_reply(state: &AppState, session_id: &str, user_id: &str, label: String, text: String) {
+async fn handle_ai_reply(state: &AppState, session_id: &str, user_id: &str, label: String, text: String, chat_id: &str) {
     if !AI_REPLY_LABELS.contains(&label.as_str()) || text.trim().is_empty() {
         return;
     }
-    post_chat(state, session_id, &label, text, Some(user_id.to_string())).await;
+    post_chat_in(state, session_id, chat_id, &label, text, Some(user_id.to_string())).await;
 }
 
 const AI_REPLY_LABELS: [&str; 3] = ["AI (Ask)", "AI (Plan)", "AI (Agent)"];

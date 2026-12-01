@@ -108,6 +108,10 @@ pub struct ChatMessage {
     // skip the echo of a reply it already shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    // Which chat of the session it belongs to; empty for the first ("Main").
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat_id: String,
 }
 
 // ---- Sessions ----

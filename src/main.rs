@@ -1,6 +1,7 @@
 mod agent;
 mod auth;
 mod catchup;
+mod chats;
 mod checkpoint;
 mod client_ip;
 mod crdt;

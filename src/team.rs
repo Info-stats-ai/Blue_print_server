@@ -885,8 +885,8 @@ mod tests {
         let plan: String = (1..=12).map(|step| format!("{step}. Carol: build part {step} of gift cards, with tests. {}\n", "detail ".repeat(100))).collect();
         assert!(plan.chars().count() > 4 * DIGEST_MAX_MESSAGE_CHARS);
         let messages = vec![
-            ChatMessage { id: 1, sender: "u-alice".to_string(), text: "hi team".to_string(), author: None },
-            ChatMessage { id: 2, sender: "u-alice".to_string(), text: plan.clone(), author: None },
+            ChatMessage { id: 1, sender: "u-alice".to_string(), text: "hi team".to_string(), author: None, ..Default::default() },
+            ChatMessage { id: 2, sender: "u-alice".to_string(), text: plan.clone(), author: None, ..Default::default() },
         ];
         let transcript = planner_transcript(&messages, &names());
         assert!(transcript.contains("12. Carol: build part 12"), "the last step is there");
@@ -897,7 +897,7 @@ mod tests {
     fn the_planner_drops_the_oldest_messages_before_cutting_the_newest() {
         let long = "word ".repeat(3_000); // 15,000 characters each
         let messages: Vec<ChatMessage> = (1..=8)
-            .map(|id| ChatMessage { id, sender: "u-alice".to_string(), text: format!("message {id} {long}"), author: None })
+            .map(|id| ChatMessage { id, sender: "u-alice".to_string(), text: format!("message {id} {long}"), author: None, ..Default::default() })
             .collect();
         let transcript = planner_transcript(&messages, &names());
         assert!(transcript.chars().count() <= PLANNER_MAX_TRANSCRIPT_CHARS);
@@ -908,8 +908,8 @@ mod tests {
     #[test]
     fn transcript_names_speakers_and_truncates() {
         let messages = vec![
-            ChatMessage { id: 1, sender: "u-alice".to_string(), text: "hello".to_string(), author: None },
-            ChatMessage { id: 2, sender: "AI (Agent)".to_string(), text: "x".repeat(20), author: Some("u-bob".to_string()) },
+            ChatMessage { id: 1, sender: "u-alice".to_string(), text: "hello".to_string(), author: None, ..Default::default() },
+            ChatMessage { id: 2, sender: "AI (Agent)".to_string(), text: "x".repeat(20), author: Some("u-bob".to_string()), ..Default::default() },
         ];
         let transcript = format_transcript(&messages, &names(), 5);
         assert_eq!(transcript, "[alice] hello\n[AI (Agent) for bob] xxxxx…");
