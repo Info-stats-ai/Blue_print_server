@@ -1,0 +1,1 @@
+{"name":"MATLAB","version":"0.1.1","description":"MATLAB support for Zed","authors":["Mark Shui Hu <watermarkhu@gmail.com>"],"repository":"https://github.com/watermarkhu/zed-matlab","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

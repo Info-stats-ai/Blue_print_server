@@ -1,0 +1,1 @@
+{"name":"D","version":"0.0.10","description":"D language support","authors":["Garrett D'Amore <garrett@staysail.tech>"],"repository":"https://github.com/staysail/zed-d","schema_version":1,"wasm_api_version":"0.0.6","provides":["languages","grammars","language-servers"]}

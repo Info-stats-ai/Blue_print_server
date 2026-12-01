@@ -1,0 +1,1 @@
+{"name":"Haxe","version":"0.4.1","description":"Language server and syntax highlighting support for the Haxe programming language.","authors":["Frixuu <kontakt@lukasz.xyz>"],"repository":"https://github.com/Frixuu/Zed-Haxe","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

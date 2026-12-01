@@ -1,0 +1,1 @@
+{"name":"C3","version":"0.0.2","description":"This extension bring basic c3 language support to zed. NOTE: This extension is still a WIP!","authors":["Aiden Olsen <olsenaiden33@gmail.com>"],"repository":"https://github.com/AineeJames/c3-zed","schema_version":1,"wasm_api_version":"0.0.6","provides":["languages","grammars","language-servers"]}

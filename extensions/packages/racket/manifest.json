@@ -1,0 +1,1 @@
+{"name":"Racket","version":"0.1.1","description":"Racket support.","authors":["Mikayla Maki <mikayla@zed.dev>"],"repository":"https://github.com/zed-extensions/racket","schema_version":1,"wasm_api_version":"0.6.0","provides":["languages","grammars","language-servers"]}

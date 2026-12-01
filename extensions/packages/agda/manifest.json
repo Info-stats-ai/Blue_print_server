@@ -1,0 +1,1 @@
+{"name":"Agda","version":"0.2.1","description":"Agda support.","authors":["Haohan Yang yanghaohanmail@gmail.com"],"repository":"https://github.com/haohanyang/agda-zed","schema_version":1,"wasm_api_version":"0.1.0","provides":["languages","grammars","language-servers"]}

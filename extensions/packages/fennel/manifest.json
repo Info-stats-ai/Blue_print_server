@@ -1,0 +1,1 @@
+{"name":"Fennel","version":"0.2.0","description":"Fennel language support.","authors":["Peter Tripp <petertripp@gmail.com>"],"repository":"https://github.com/notpeter/fennel-zed","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

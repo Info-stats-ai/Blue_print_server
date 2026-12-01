@@ -1,0 +1,1 @@
+{"name":"SSH Config","version":"0.4.0","description":"Provides syntax highlighting for SSH config files","authors":["Pranav Mangal <pranav.mangal.7@gmail.com>"],"repository":"https://github.com/pranavmangal/zed-ssh-config","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

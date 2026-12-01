@@ -1,0 +1,1 @@
+{"name":"Nu","version":"0.0.11","description":"Nushell language support for Zed","authors":["Mikayla Maki <mikayla@zed.dev>","Joseph Lyons <joseph@zed.dev>","Darren Schroeder"],"repository":"https://github.com/zed-extensions/nu","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

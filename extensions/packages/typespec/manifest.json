@@ -1,0 +1,1 @@
+{"name":"Typespec","version":"0.0.1","description":"Typespec support.","authors":["Denis Rhoden Jr. <denis@whisper.markets>"],"repository":"https://github.com/rhodee/zed-typespec","schema_version":1,"wasm_api_version":"0.6.0","provides":["languages","grammars","language-servers"]}

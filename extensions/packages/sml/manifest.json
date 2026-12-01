@@ -1,0 +1,1 @@
+{"name":"Standard ML","version":"0.2.0","description":"Standard ML language support for Zed","authors":["Omar Jatoi <git@omarjatoi.com>"],"repository":"https://github.com/omarjatoi/zed-sml","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

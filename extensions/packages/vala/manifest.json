@@ -1,0 +1,1 @@
+{"name":"Vala","version":"0.3.0","description":"Vala support.","authors":["Lleyton Gray <lleyton@fyralabs.com>"],"repository":"https://github.com/FyraLabs/zed-vala","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

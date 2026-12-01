@@ -1,0 +1,1 @@
+{"name":"Uiua","version":"0.0.2","description":"Uiua support.","authors":["Max Brunsfeld <max@zed.dev>"],"repository":"https://github.com/zed-extensions/uiua","schema_version":1,"wasm_api_version":"0.1.0","provides":["languages","grammars","language-servers"]}

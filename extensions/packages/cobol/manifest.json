@@ -1,0 +1,1 @@
+{"name":"COBOL","version":"0.0.5","description":"COBOL language server and syntax highlighting","authors":["William Walker <w_walker@icloud.com>"],"repository":"https://github.com/willswire/zed-cobol","schema_version":1,"wasm_api_version":"0.2.0","provides":["languages","grammars","language-servers"]}

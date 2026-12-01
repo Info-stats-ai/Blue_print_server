@@ -1,0 +1,1 @@
+{"name":"PureScript","version":"0.1.3","description":"PureScript support.","authors":["Iván Molina Rebolledo <ivanmolinarebolledo@gmail.com>"],"repository":"https://github.com/zed-extensions/purescript","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

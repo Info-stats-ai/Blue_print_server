@@ -1,0 +1,1 @@
+{"name":"EJS","version":"0.0.1","description":"EJS template support for Zed","authors":["Dang Huynh"],"repository":"https://github.com/dangh/zed-ejs","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

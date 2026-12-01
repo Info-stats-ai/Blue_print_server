@@ -1,0 +1,1 @@
+{"name":"Vale Language Server","version":"0.0.2","description":"Zed extension adding Vale spell checking and style checking.","authors":["Jan van den Berg <koozz@linux.com>"],"repository":"https://github.com/koozz/zed-vale","schema_version":1,"wasm_api_version":"0.0.6","provides":["language-servers"]}

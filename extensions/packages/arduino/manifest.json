@@ -1,0 +1,1 @@
+{"name":"Arduino","version":"0.1.0","description":"Arduino language support with syntax highlighting and arduino-language-server integration.","authors":["mambuco <mambuco@mambuco.dev>"],"repository":"https://github.com/mambuco/zed-arduino","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

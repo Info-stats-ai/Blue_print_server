@@ -1,0 +1,1 @@
+{"name":"Pug","version":"0.0.3","description":"Pug syntax support for Zed","authors":["BawAppie <pp121324@gmail.com>"],"repository":"https://github.com/Baw-Appie/zed-pug","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

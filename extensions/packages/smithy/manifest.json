@@ -1,0 +1,1 @@
+{"name":"Smithy","version":"0.0.1","description":"Smithy language support for Zed","authors":["Josh Rutkowski <joshrutk@amazon.com>"],"repository":"https://github.com/joshrutkowski/zed-smithy","schema_version":0,"wasm_api_version":null,"provides":["languages","grammars"]}

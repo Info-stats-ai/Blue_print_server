@@ -1,0 +1,1 @@
+{"name":"Scheme","version":"0.0.6","description":"Scheme support.","authors":["Mikayla Maki <mikayla@zed.dev>"],"repository":"https://github.com/zed-extensions/scheme","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

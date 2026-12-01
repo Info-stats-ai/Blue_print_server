@@ -1,0 +1,1 @@
+{"name":"Odin","version":"0.3.16","description":"Odin support.","authors":["Mo Nematzadeh <mohammad.h.nematzadeh@gmail.com>"],"repository":"https://github.com/zed-extensions/odin","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

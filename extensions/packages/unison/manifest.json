@@ -1,0 +1,1 @@
+{"name":"unison","version":"0.0.9","description":"Unison support for Zed. The friendly programming language from the future with the editor from the future.","authors":["zetashift <rskaraya@gmail.com>"],"repository":"https://github.com/zetashift/unison-zed","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

@@ -1,0 +1,1 @@
+{"name":"Luau","version":"0.3.8","description":"Luau support.","authors":["teapo <4teapo@gmail.com>"],"repository":"https://github.com/4teapo/zed-luau","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

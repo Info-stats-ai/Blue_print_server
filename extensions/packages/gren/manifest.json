@@ -1,0 +1,1 @@
+{"name":"Gren","version":"0.2.0","description":"Syntax highlighting for Gren","authors":["Johan Alkstål <code@johanalkstal.se>"],"repository":"https://github.com/johanalkstal/gren-lang-extension","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

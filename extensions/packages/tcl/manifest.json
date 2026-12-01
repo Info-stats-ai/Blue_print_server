@@ -1,0 +1,1 @@
+{"name":"TCL Language","version":"0.0.2","description":"An Extension providing TCL Language highlighting","authors":["Richnou <leys.richard@gmail.com>"],"repository":"https://github.com/richnou/kissb-zed-tcl","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

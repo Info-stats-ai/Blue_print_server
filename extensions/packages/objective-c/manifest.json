@@ -1,0 +1,1 @@
+{"name":"Objective-C","version":"1.0.1","description":"Support for Objective-C","authors":["Akzestia <akzestia@gmail.com>"],"repository":"https://github.com/Akzestia/objcpp","schema_version":1,"wasm_api_version":"0.6.0","provides":["languages","grammars","language-servers"]}

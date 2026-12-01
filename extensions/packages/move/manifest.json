@@ -1,0 +1,1 @@
+{"name":"Move","version":"0.0.4","description":"Move language support for the zed editor.","authors":["Alexandros Tzimas <alex.tzimas@mystenlabs.com>","lispking <lispking@qq.com>"],"repository":"https://github.com/MystenLabs/move-zed-extension","schema_version":1,"wasm_api_version":"0.0.6","provides":["languages","grammars","language-servers","snippets"]}

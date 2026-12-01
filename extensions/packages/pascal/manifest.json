@@ -1,0 +1,1 @@
+{"name":"Pascal","version":"0.1.0","description":"Pascal language support.","authors":["Guilherme Caldas <gcaldas@chemis.tech>"],"repository":"https://github.com/ChemisTechlabs/zed-pascal","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

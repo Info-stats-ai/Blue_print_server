@@ -1,0 +1,1 @@
+{"name":"Beancount","version":"0.1.2","description":"Beancount support.","authors":["Max Brunsfeld <max@zed.dev>","Marshall Bowers <marshall@zed.dev>"],"repository":"https://github.com/zed-extensions/beancount","schema_version":1,"wasm_api_version":"0.2.0","provides":["languages","grammars","language-servers"]}

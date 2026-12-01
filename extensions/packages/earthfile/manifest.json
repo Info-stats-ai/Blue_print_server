@@ -1,0 +1,1 @@
+{"name":"Earthfile","version":"0.1.0","description":"Earthly language server and syntax highlighting","authors":["Gaëtan Lehmann <gaetan.lehmann@gmail.com>"],"repository":"https://github.com/glehmann/earthfile.zed","schema_version":1,"wasm_api_version":"0.0.6","provides":["languages","grammars","language-servers"]}

@@ -1,0 +1,1 @@
+{"name":"Janet","version":"0.0.1","description":"Zed extension for Janet programming language.","authors":["Vijay Kiran <mail@vijaykiran.com>"],"repository":"https://github.com/vijaykiran/janet-zed","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

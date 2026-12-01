@@ -1,0 +1,1 @@
+{"name":"Meson","version":"1.0.0","description":"Extension for the Meson build system.","authors":["Job Paardekooper <job@jpsoftware.nl>"],"repository":"https://github.com/jobpaardekooper/zed-meson","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

@@ -1,0 +1,1 @@
+{"name":"Basher","version":"0.0.5","description":"Bash-language-server support","authors":["d1y <chenhonzhou@gmail.com>"],"repository":"https://github.com/zed-extensions/bash","schema_version":1,"wasm_api_version":"0.7.0","provides":["language-servers"]}

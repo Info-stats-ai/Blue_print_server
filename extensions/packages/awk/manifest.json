@@ -1,0 +1,1 @@
+{"name":"AWK","version":"0.0.1","description":"AWK syntax for Zed","authors":["Dang Huynh"],"repository":"https://github.com/dangh/zed-awk","schema_version":1,"wasm_api_version":null,"provides":["languages","grammars"]}

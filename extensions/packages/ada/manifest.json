@@ -1,0 +1,1 @@
+{"name":"Ada","version":"0.4.0","description":"Ada language support for Zed.","authors":["wisn <hi@wisn.ch>"],"repository":"https://github.com/wisn/zed-ada-language","schema_version":1,"wasm_api_version":"0.2.0","provides":["languages","grammars","language-servers"]}

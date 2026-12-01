@@ -1,0 +1,1 @@
+{"name":"Verilog","version":"0.0.19","description":"Verilog and SystemVerilog support","authors":["someone13574 <owenlaw222@gmail.com>"],"repository":"https://github.com/someone13574/zed-verilog-extension","schema_version":1,"wasm_api_version":"0.7.0","provides":["languages","grammars","language-servers"]}

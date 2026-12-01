@@ -1,0 +1,1 @@
+{"name":"ltex","version":"0.2.0","description":"LTEX+ Language Server support for Zed editor","authors":["Vitaly Slobodin <vitaliy.slobodin@gmail.com>"],"repository":"https://github.com/vitallium/zed-ltex","schema_version":1,"wasm_api_version":"0.7.0","provides":["language-servers"]}
