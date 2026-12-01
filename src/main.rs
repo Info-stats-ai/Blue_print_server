@@ -1,3 +1,6 @@
+// The session snapshot is one large `json!`; each field adds a level.
+#![recursion_limit = "256"]
+
 mod agent;
 mod auth;
 mod catchup;
