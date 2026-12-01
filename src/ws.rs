@@ -186,6 +186,9 @@ struct SessionChannel {
     // How each person's copy compares with main: files not in main yet,
     // and files in main they haven't taken yet. Counts only.
     track: HashMap<String, [u32; 2]>,
+    // The same in git's terms, for someone on a branch of their own:
+    // commits ahead of the session's main branch, and behind it.
+    track_commits: HashMap<String, [u32; 2]>,
     // The latest agent steps people shared, oldest first, for late joiners.
     agent_steps: std::collections::VecDeque<serde_json::Value>,
     // The latest agent runs, oldest first: each task an agent took on, how it
@@ -715,6 +718,7 @@ impl Hub {
                 tasks: TaskBoard::default(),
                 agent_activity: HashMap::new(),
                 track: HashMap::new(),
+                track_commits: HashMap::new(),
                 claims: HashMap::new(),
             });
         channel.peers.insert(user_id.to_string());
@@ -965,6 +969,7 @@ impl Hub {
             channel.presence.remove(user_id);
             channel.agent_activity.remove(user_id);
             channel.track.remove(user_id);
+            channel.track_commits.remove(user_id);
             channel.claims.remove(user_id);
             channel
                 .last_seen_total_messages
@@ -2039,12 +2044,22 @@ impl Hub {
 
     /// Records how one person's copy compares with main. False when it is
     /// what was already known, so nothing needs telling.
-    pub async fn set_track(&self, session_id: &str, user_id: &str, ahead: u32, behind: u32) -> bool {
+    pub async fn set_track(&self, session_id: &str, user_id: &str, ahead: u32, behind: u32, commits: Option<[u32; 2]>) -> bool {
         let mut map = self.inner.write().await;
-        match map.get_mut(session_id) {
-            Some(channel) => channel.track.insert(user_id.to_string(), [ahead, behind]) != Some([ahead, behind]),
-            None => false,
-        }
+        let Some(channel) = map.get_mut(session_id) else {
+            return false;
+        };
+        let files_changed = channel.track.insert(user_id.to_string(), [ahead, behind]) != Some([ahead, behind]);
+        let commits_before = match commits {
+            Some(commits) => channel.track_commits.insert(user_id.to_string(), commits),
+            None => channel.track_commits.remove(user_id),
+        };
+        files_changed || commits_before != commits
+    }
+
+    pub async fn get_track_commits(&self, session_id: &str) -> HashMap<String, [u32; 2]> {
+        let map = self.inner.read().await;
+        map.get(session_id).map(|channel| channel.track_commits.clone()).unwrap_or_default()
     }
 
     pub async fn get_track(&self, session_id: &str) -> HashMap<String, [u32; 2]> {
@@ -2313,6 +2328,7 @@ async fn handle_socket(
     let changes = state.hub.get_changes(&session_id).await;
     let agent_activity = state.hub.get_agent_activity(&session_id).await;
     let track = state.hub.get_track(&session_id).await;
+    let track_commits = state.hub.get_track_commits(&session_id).await;
     state
         .hub
         .seed_agent_steps_if_empty(&session_id, remembered_agent_steps(&state.pool, &session_id).await)
@@ -2407,6 +2423,7 @@ async fn handle_socket(
         "changes": changes,
         "agent_activity": agent_activity,
         "track": track,
+        "track_commits": track_commits,
         "agent_steps": agent_steps,
         "agent_runs": agent_runs,
         "decisions": decisions,
@@ -2768,6 +2785,9 @@ enum ClientMessage {
         ahead: u32,
         #[serde(default)]
         behind: u32,
+        // On a git branch of their own: commits ahead of main, and behind.
+        #[serde(default)]
+        commits: Option<[u32; 2]>,
     },
     // What this user's AI agent is doing, so everyone (and every other
     // agent) knows who is working on what. `None` status clears it.
@@ -3418,12 +3438,16 @@ async fn handle_client_message(
             team::assign_task(state, session_id, user_id, &id, assignee.as_deref()).await;
             None
         }
-        ClientMessage::Track { ahead, behind } => {
+        ClientMessage::Track { ahead, behind, commits } => {
             let (ahead, behind) = (ahead.min(9_999), behind.min(9_999));
-            if state.hub.set_track(session_id, user_id, ahead, behind).await {
+            let commits = commits.map(|[ahead, behind]| [ahead.min(9_999), behind.min(9_999)]);
+            if state.hub.set_track(session_id, user_id, ahead, behind, commits).await {
                 state
                     .hub
-                    .broadcast(session_id, &json!({"type": "track", "user_id": user_id, "ahead": ahead, "behind": behind}))
+                    .broadcast(
+                        session_id,
+                        &json!({"type": "track", "user_id": user_id, "ahead": ahead, "behind": behind, "commits": commits}),
+                    )
                     .await;
             }
             None

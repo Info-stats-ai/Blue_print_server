@@ -196,6 +196,7 @@ async fn main() {
         .route("/ws", get(ws::ws_handler))
         .route("/github/webhook", post(github::webhook))
         .route("/join/{id}", get(github::join_page))
+        .route("/j/{code}", get(handlers::short_join_page))
         .route("/auth/signin", get(site::signin))
         // The extension store, in the shape the IDE's extension host expects.
         .route("/api/extensions", get(extensions::search))

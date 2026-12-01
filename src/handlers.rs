@@ -145,12 +145,12 @@ pub async fn join_session(
     Path(session_id): Path<String>,
     payload: Option<Json<JoinSessionRequest>>,
 ) -> Result<Json<JoinResponse>, AppError> {
-    let session: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT invite_token, owner_id FROM sessions WHERE id = ?")
+    let session: Option<(Option<String>, String, String)> =
+        sqlx::query_as("SELECT invite_token, owner_id, name FROM sessions WHERE id = ?")
             .bind(&session_id)
             .fetch_optional(&state.pool)
             .await?;
-    let Some((invite_token, owner_id)) = session else {
+    let Some((invite_token, owner_id, name)) = session else {
         return Err(AppError::NotFound("session not found".into()));
     };
     let already_member: Option<(String,)> =
@@ -160,7 +160,7 @@ pub async fn join_session(
             .fetch_optional(&state.pool)
             .await?;
     if already_member.is_some() {
-        return Ok(Json(JoinResponse { ok: true, pending: false }));
+        return Ok(Json(JoinResponse { ok: true, pending: false, name: Some(name) }));
     }
     let offered = payload.and_then(|Json(payload)| payload.invite);
     if !invite_matches(invite_token.as_deref(), offered.as_deref()) {
@@ -192,7 +192,7 @@ pub async fn join_session(
             notify_owner_of_requests(&state, &session_id, &owner_id).await;
         }
     }
-    Ok(Json(JoinResponse { ok: true, pending: true }))
+    Ok(Json(JoinResponse { ok: true, pending: true, name: None }))
 }
 
 /// Who is waiting to be let in. Their emails only go to the owner.
@@ -317,7 +317,9 @@ pub fn invite_code(session_id: &str, invite_token: Option<&str>) -> String {
 /// Letters and digits that can't be mistaken for each other when read out
 /// or typed (no I, L, O, 0 or 1).
 const JOIN_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const JOIN_CODE_LENGTH: usize = 10;
+/// Six characters: short enough to say aloud. A code only gets someone as
+/// far as asking the owner, and guesses are rate-limited like sign-ins.
+const JOIN_CODE_LENGTH: usize = 6;
 
 fn new_join_code() -> String {
     let random = Uuid::new_v4();
@@ -334,12 +336,31 @@ pub fn normalize_join_code(typed: &str) -> Option<String> {
     (code.len() == JOIN_CODE_LENGTH && code.bytes().all(|byte| JOIN_CODE_ALPHABET.contains(&byte))).then_some(code)
 }
 
-/// How a join code is shown: two groups of five, "K7QF3-MXP2A".
+/// How a join code is shown: as it is, "K7QF3M".
 pub fn shown_join_code(code: &str) -> String {
-    match code.len() {
-        JOIN_CODE_LENGTH => format!("{}-{}", &code[..5], &code[5..]),
-        _ => code.to_string(),
-    }
+    code.to_string()
+}
+
+/// The short link for a session: a web page that opens the app on it.
+pub async fn short_join_page(Path(code): Path<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(code) = normalize_join_code(&code) else {
+        return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    let link = format!("i-ide://i-mode/join/{code}");
+    axum::response::Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+         <title>Join in I</title>\
+         <style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;line-height:1.5;background:#0b0c0f;color:#e8e8ea}}\
+         a.button{{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;background:#e8e8ea;color:#0b0c0f;text-decoration:none}}\
+         code{{background:#1b1d22;padding:.15rem .4rem;border-radius:4px;letter-spacing:.08em}}p.small{{color:#9a9ca3}}</style>\
+         <script>window.addEventListener('load',function(){{location.href='{link}'}})</script></head><body>\
+         <h1>Join the session</h1>\
+         <p><a class=\"button\" href=\"{link}\">Open in I</a></p>\
+         <p class=\"small\">Nothing happened? Open I, choose Join, and type <code>{code}</code></p>\
+         </body></html>"
+    ))
+    .into_response()
 }
 
 /// The session's short join code, made the first time it's asked for.
@@ -379,18 +400,47 @@ pub async fn ensure_join_code(pool: &sqlx::SqlitePool, session_id: &str) -> Opti
 /// gets the same answer as a malformed one.
 pub async fn resolve_join_code(
     State(state): State<AppState>,
-    Extension(AuthUser(_user_id)): Extension<AuthUser>,
+    Extension(AuthUser(user_id)): Extension<AuthUser>,
     Path(code): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if !may_try_join_code(&user_id) {
+        return Err(AppError::BadRequest("too many wrong join codes; wait a few minutes and try again".into()));
+    }
     let not_found = || AppError::NotFound("that join code isn't valid".into());
-    let code = normalize_join_code(&code).ok_or_else(not_found)?;
+    let Some(code) = normalize_join_code(&code) else {
+        note_wrong_join_code(&user_id);
+        return Err(not_found());
+    };
     let session: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT id, invite_token FROM sessions WHERE join_code = ?")
             .bind(&code)
             .fetch_optional(&state.pool)
             .await?;
-    let (session_id, invite_token) = session.ok_or_else(not_found)?;
+    let Some((session_id, invite_token)) = session else {
+        note_wrong_join_code(&user_id);
+        return Err(not_found());
+    };
     Ok(Json(serde_json::json!({ "invite": invite_code(&session_id, invite_token.as_deref()) })))
+}
+
+/// Wrong join codes each person typed lately. A few typos are fine; a
+/// stream of them is someone guessing, and a short code must not be
+/// guessable.
+static WRONG_JOIN_CODES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+const WRONG_JOIN_CODES_ALLOWED: u32 = 8;
+const WRONG_JOIN_CODES_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn may_try_join_code(user_id: &str) -> bool {
+    let mut wrong = WRONG_JOIN_CODES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    wrong.retain(|_, (since, _)| since.elapsed() < WRONG_JOIN_CODES_WINDOW);
+    wrong.get(user_id).is_none_or(|(_, count)| *count < WRONG_JOIN_CODES_ALLOWED)
+}
+
+fn note_wrong_join_code(user_id: &str) {
+    let mut wrong = WRONG_JOIN_CODES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = wrong.entry(user_id.to_string()).or_insert((std::time::Instant::now(), 0));
+    entry.1 += 1;
 }
 
 fn invite_matches(expected: Option<&str>, offered: Option<&str>) -> bool {
@@ -911,13 +961,21 @@ mod invite_tests {
         assert!(!invite_matches(Some("abc123"), None));
         assert!(!invite_matches(None, Some("abc123")));
         assert_eq!(invite_code("id", Some("secret")), "id.secret");
-        // A join code is ten clear characters, however it's typed.
+        // A join code is six clear characters, however it's typed.
         let code = new_join_code();
-        assert_eq!(code.len(), 10);
+        assert_eq!(code.len(), 6);
         assert_eq!(normalize_join_code(&shown_join_code(&code).to_lowercase()), Some(code.clone()));
-        assert_eq!(normalize_join_code("k7qf3 mxp2a"), Some("K7QF3MXP2A".to_string()));
-        assert_eq!(normalize_join_code("K7QF3-MXP2"), None, "too short");
-        assert_eq!(normalize_join_code("K7QF3-MXP2O"), None, "O isn't used");
+        assert_eq!(normalize_join_code("k7q f3m"), Some("K7QF3M".to_string()));
+        assert_eq!(normalize_join_code("K7Q-F3"), None, "too short");
+        assert_eq!(normalize_join_code("K7QF3-MXP2A"), None, "the old long kind");
+        assert_eq!(normalize_join_code("K7QF3O"), None, "O isn't used");
+        // A few wrong codes are typos; many are guessing, and are stopped.
+        for _ in 0..WRONG_JOIN_CODES_ALLOWED {
+            assert!(may_try_join_code("guesser"));
+            note_wrong_join_code("guesser");
+        }
+        assert!(!may_try_join_code("guesser"));
+        assert!(may_try_join_code("someone else"));
     }
 
     #[tokio::test]

@@ -69,6 +69,14 @@ async def main():
     capped = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"])
     check("Absurd numbers are capped", capped is not None and capped["ahead"] == 9999, capped)
 
+    # On a git branch of their own, the same in commits: ahead of main, behind it.
+    await b.send({"type": "track", "ahead": 1, "behind": 0, "commits": [3, 2]})
+    with_commits = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"] and m.get("commits"))
+    check("Commits ahead of and behind main are told too", with_commits is not None and with_commits["commits"] == [3, 2], with_commits)
+    await b.send({"type": "track", "ahead": 1, "behind": 0})
+    back = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"])
+    check("Back on main, the commit numbers go away", back is not None and back.get("commits") is None, back)
+
     # Someone who leaves takes their comparison with them.
     await b.close()
     await asyncio.sleep(0.5)

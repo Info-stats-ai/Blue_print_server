@@ -145,6 +145,10 @@ pub struct JoinResponse {
     pub ok: bool,
     // The invite was good; the session owner still has to let them in.
     pub pending: bool,
+    // The session's name, once they are in: what their folder for it is
+    // called. Never told to someone still waiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
