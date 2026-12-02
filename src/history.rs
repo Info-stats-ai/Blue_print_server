@@ -338,6 +338,22 @@ pub struct ProjectAt {
     newer_paths: Vec<String>,
 }
 
+/// Notes that `path` was removed for everyone, so the project as of a later
+/// moment doesn't bring it back. Its earlier versions stay readable.
+pub async fn record_removal(pool: &sqlx::SqlitePool, session_id: &str, path: &str, branch: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO file_removals (session_id, branch, path, after_version) \
+         VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM file_versions WHERE session_id = ?))",
+    )
+    .bind(session_id)
+    .bind(branch)
+    .bind(path)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Each file of `session_id` on `branch` as it was right after version
 /// `version_id`, and the files first shared after it.
 pub async fn project_at(
@@ -356,8 +372,25 @@ pub async fn project_at(
     .bind(MAX_PROJECT_FILES)
     .fetch_all(pool)
     .await?;
+    // A file removed for everyone before that moment, and not written again
+    // since, wasn't part of the project then. (At the very version it was
+    // removed after, it was still there.)
+    let removed: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT path, MAX(after_version) FROM file_removals WHERE session_id = ? AND branch = ? AND after_version < ? \
+         GROUP BY path",
+    )
+    .bind(session_id)
+    .bind(branch)
+    .bind(version_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     let mut files = Vec::with_capacity(newest.len());
     for (path, id) in newest {
+        if removed.get(&path).is_some_and(|after| id <= *after) {
+            continue;
+        }
         if let Some(content) = content_of(pool, session_id, id).await? {
             files.push(ProjectFile { path, version_id: id, content });
         }
@@ -692,6 +725,38 @@ pub async fn usage_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_removed_file_is_not_in_the_project_from_then_on() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let newest = |pool: sqlx::SqlitePool| async move {
+            let (id,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM file_versions WHERE session_id = 's'").fetch_one(&pool).await.unwrap();
+            id
+        };
+        let paths = |pool: sqlx::SqlitePool, at: i64| async move {
+            project_at(&pool, "s", "", at).await.unwrap().0.into_iter().map(|file| file.path).collect::<Vec<_>>()
+        };
+        assert!(record(&pool, "s", "keep.py", "", "k = 1\n", None, "alice", None).await.unwrap());
+        assert!(record(&pool, "s", "gone.py", "", "g = 1\n", None, "alice", Some("agent")).await.unwrap());
+        let with_both = newest(pool.clone()).await;
+        record_removal(&pool, "s", "gone.py", "").await.unwrap();
+        assert!(record(&pool, "s", "keep.py", "", "k = 2\n", Some("k = 1\n"), "bob", None).await.unwrap());
+        let after_removal = newest(pool.clone()).await;
+
+        assert_eq!(paths(pool.clone(), with_both).await, ["gone.py", "keep.py"], "it was there at that moment");
+        assert_eq!(paths(pool.clone(), after_removal).await, ["keep.py"], "removed by then: it doesn't come back");
+
+        // Written again later: it's part of the project again from that version on.
+        assert!(record(&pool, "s", "gone.py", "", "g = 2\n", None, "bob", None).await.unwrap());
+        let written_again = newest(pool.clone()).await;
+        assert_eq!(paths(pool.clone(), written_again).await, ["gone.py", "keep.py"]);
+        assert_eq!(paths(pool.clone(), after_removal).await, ["keep.py"], "the moment in between still has it removed");
+
+        // Another session, or another branch, is untouched by this one's removal.
+        assert!(record(&pool, "other", "gone.py", "", "x\n", None, "carol", None).await.unwrap());
+        let (other,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM file_versions WHERE session_id = 'other'").fetch_one(&pool).await.unwrap();
+        assert_eq!(project_at(&pool, "other", "", other).await.unwrap().0.len(), 1);
+    }
 
     #[tokio::test]
     async fn versions_are_kept_once_per_change_and_can_be_read_back() {

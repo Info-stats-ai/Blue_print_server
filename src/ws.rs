@@ -3337,6 +3337,11 @@ async fn handle_client_message(
                 return Some(json!({"type": "file_delete_refused", "path": path}));
             }
             state.hub.remove_file_in(session_id, &lane, &path).await;
+            // History keeps its versions, and knows it's gone from here on,
+            // so putting the project back to a later moment doesn't return it.
+            if let Err(error) = crate::history::record_removal(&state.pool, session_id, &path, lane.history_key()).await {
+                eprintln!("history: noting the removal of {path} for {session_id} failed: {error}");
+            }
             // The session's list of changes no longer names it, now or after a restart.
             persist_changes(state, session_id).await;
             state
