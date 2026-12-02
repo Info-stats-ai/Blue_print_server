@@ -4,6 +4,14 @@
 <figure class="small"><img width="296" height="545" src="/docs/img/team-activity.jpg" alt="Team activity: Bob and Carol under People, the Tasks section, then Files with the sync switch set to Manual and four files marked conflict, to review, not sent and in sync." loading="lazy"><figcaption>Team activity during a session.</figcaption></figure>
 <p>It opens by itself when you start or join a session. Its button in the status bar shows or hides it, and you can drag the line between it and the file folder to resize it.</p>
 
+<h2 id="track">Track</h2>
+<p><strong>Track</strong> draws the session as a tree. <strong>Main</strong>, the work the whole team has, is one line. Each person is a branch off it, with their tasks, what their AI is doing now and the files they changed. Open it with the branch icon at the top of Team activity; it is the same for everyone.</p>
+<ul>
+  <li><strong>↑</strong> beside a person counts their files that aren't in main yet. <strong>↓</strong> counts files in main they haven't taken yet.</li>
+  <li>If a project uses Git and someone is on a branch of their own, Track also shows how many commits they are ahead of and behind main.</li>
+  <li>Someone who has left but still has tasks stays on the tree, marked <strong>away</strong>.</li>
+</ul>
+<p>Team activity shows the same tree in the side panel: each person, with their AI's work under them.</p>
 <h2>People and tasks</h2>
 <p><strong>People</strong> lists who is present and which file and line each person is on. A colored label shows what they're doing: amber for <strong>editing</strong>, blue for <strong>agent running</strong>, grey for <strong>idle</strong>. <strong>Tasks</strong> come from a plan someone shared; each has an owner and a status. See <a href="/docs/tasks">Tasks</a>.</p>
 
@@ -40,7 +48,7 @@
 <p>While their AI is still working on the task, that file waits: it reaches you when the task ends, together with the AI's fixes to the code that calls it, instead of half-finished. That's also your window to step in.</p>
 <p>Select <strong>Hold on</strong> to ask their AI to stop. Their AI is told, and the file stays unsent until its owner syncs it. Select <strong>X</strong> if the change is fine by you.</p>
 <h2>Tests after changes</h2>
-<p>When you save, when your AI edits a file, and when a teammate's change lands in your copy, I-IDE runs the tests that use what changed, on your machine, and shows the result in Team activity: passed, or failed with the lines that explain why and <strong>Ask AI to fix</strong>. Only those test files run, so it takes seconds. It works with Python (pytest or unittest), Go, and JavaScript or TypeScript with Vitest or Jest. A newer run of the same tests replaces the older result. Switch it off under <strong>AI &amp; sharing…</strong> → <strong>When code changes</strong>.</p>
+<p>When you save, when your AI edits a file, and when a teammate's change lands in your copy, I-IDE runs the tests that use what changed, on your machine, and shows the result in Team activity: passed, or failed with the lines that explain why and <strong>Ask AI to fix</strong>. Only those test files run, so it takes seconds. It works with Python (pytest or unittest), Go, and JavaScript or TypeScript with Vitest or Jest. A newer run of the same tests replaces the older result. Switch it off under <strong>AI &amp; sharing</strong> → <strong>When code changes</strong>.</p>
 <h2>Discussion summary</h2>
 <p>When a session's chat gets long, an AI keeps a short summary of it: the goal, the decisions, who's doing what and the open questions. It's marked <strong>written by AI</strong>, and every AI is told it can be wrong and that pinned decisions and the code come first. If it gets something wrong, select the warning triangle and say what. Nobody's AI is given the summary until it has been rewritten with your correction. See <a href="/docs/agent-runs#flag-as-wrong">Flag something as wrong</a>.</p>
 <h2>Versions, without git</h2>

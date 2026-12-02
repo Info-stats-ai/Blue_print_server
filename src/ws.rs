@@ -835,6 +835,54 @@ impl Hub {
         }
     }
 
+    /// Takes a file out of one lane: it no longer goes to people catching
+    /// up, and the next checkpoint is taken without it.
+    pub async fn remove_file_in(&self, session_id: &str, lane: &Lane, path: &str) {
+        let mut map = self.inner.write().await;
+        let Some(channel) = map.get_mut(session_id) else {
+            return;
+        };
+        match lane {
+            Lane::Main => {
+                channel.files.remove(path);
+                channel.symbols.remove(path);
+                channel.buffers.remove(path);
+                channel.changes.remove(path);
+                channel.file_order.retain(|existing| existing != path);
+            }
+            Lane::Branch(branch) => {
+                if let Some(files) = channel.branch_files.get_mut(branch) {
+                    files.remove(path);
+                }
+            }
+        }
+        channel.last_activity = Instant::now();
+    }
+
+    /// Sends `value` to everyone whose files are in `lane`, the sender included.
+    pub async fn broadcast_in_lane(&self, session_id: &str, lane: &Lane, value: &serde_json::Value) {
+        let message = Message::Text(value.to_string().into());
+        let map = self.inner.read().await;
+        let Some(channel) = map.get(session_id) else {
+            return;
+        };
+        let main_branch = channel.main_branch.clone();
+        let Ok(mut subscribers) = channel.subscribers.lock() else {
+            return;
+        };
+        subscribers.retain(|subscriber| {
+            if lane_for(main_branch.as_deref(), &subscriber.branch) != *lane {
+                return true;
+            }
+            if subscriber.pending.load(Ordering::Relaxed) >= MAX_PENDING_PER_CONNECTION {
+                eprintln!("ws: dropping a stalled connection in session {session_id}");
+                return false;
+            }
+            subscriber.pending.fetch_add(1, Ordering::Relaxed);
+            subscriber.tx.send(message.clone()).is_ok()
+        });
+    }
+
     /// Every synced file in one lane, for someone catching up.
     pub async fn files_in(&self, session_id: &str, lane: &Lane) -> HashMap<String, String> {
         match lane {
@@ -2172,7 +2220,7 @@ pub struct WsQuery {
 }
 
 /// What this server can handle, sent in the snapshot so clients know.
-const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests"];
+const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete"];
 
 /// The lane a connection on `branch` syncs in, given the session's main
 /// branch.
@@ -2692,6 +2740,12 @@ enum ClientMessage {
         #[serde(default)]
         base_hash: Option<String>,
     },
+    // A file removed for the team. Only the exact version the sender last
+    // had is removed, so a teammate's newer change is never thrown away.
+    FileDelete {
+        path: String,
+        base_hash: String,
+    },
     // A saved file sent as the lines that changed since `base_hash`, the
     // version the sender last knew the team had. The server applies it only
     // to that exact version and otherwise asks for the whole file.
@@ -3191,6 +3245,25 @@ async fn handle_client_message(
             let accepted = json!({"type": "file_accepted", "path": path, "hash": crate::patch::content_hash(&content)});
             handle_file_save_message(state, session_id, user_id, connection_id, &lane, path, content, origin, None).await;
             Some(accepted)
+        }
+        ClientMessage::FileDelete { path, base_hash } => {
+            if !crate::guard::is_safe_relative_path(&path) {
+                return None;
+            }
+            let lane = state.hub.lane(session_id, connection_id).await;
+            // Nothing of that name here: nothing to remove, nobody to tell.
+            let known = state.hub.get_file_in(session_id, &lane, &path).await?;
+            if crate::patch::content_hash(&known) != base_hash {
+                return Some(json!({"type": "file_delete_refused", "path": path}));
+            }
+            state.hub.remove_file_in(session_id, &lane, &path).await;
+            // The session's list of changes no longer names it, now or after a restart.
+            persist_changes(state, session_id).await;
+            state
+                .hub
+                .broadcast_in_lane(session_id, &lane, &json!({"type": "file_deleted", "path": path, "user_id": user_id, "hash": base_hash}))
+                .await;
+            None
         }
         ClientMessage::FilePatch {
             path,

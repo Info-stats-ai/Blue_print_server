@@ -7,10 +7,10 @@
   <li>Type your request and press <kbd>Return</kbd>.</li>
 </ol>
 <p>The answer appears as it's written, with a line under it saying what your AI is doing, such as <em>Reading src/cart.py</em> or <em>Waiting for your OK to run a command</em>. Its words and steps appear in the order they happen. When it writes code, a card shows the new file or what changed; select the card to open the file. When it runs a command, a card shows what the command printed.</p>
-<p>Your AI here and your AI in the Agent panel know each other's conversations, in every thread, so you can switch between them without repeating yourself. To keep them apart, choose <strong>Work separately</strong> under <strong>AI &amp; sharing</strong> in the people menu.</p>
+<p>Your AI here and your AI in the Agent panel know each other's conversations, in every thread, so you can switch between them without repeating yourself. To keep them apart, choose <strong>Work separately</strong> under <strong>AI &amp; sharing</strong> in the session menu.</p>
 <h2>Modes</h2>
 <table><thead><tr><th>Mode</th><th>Use it to</th></tr></thead><tbody>
-  <tr><td><strong>Ask</strong></td><td>Get answers about your code.</td></tr>
+  <tr><td><strong>Ask</strong></td><td>Get answers about your code. It reads the files it needs and changes nothing.</td></tr>
   <tr><td><strong>Plan</strong></td><td>Work out an approach before changing anything.</td></tr>
   <tr><td><strong>Agent</strong></td><td>Have it create and edit files and run commands.</td></tr>
 </tbody></table>
@@ -55,7 +55,7 @@
   <tr><td>AI summary</td><td>An AI-written summary. It can be wrong; pinned decisions and the code win.</td></tr>
 </tbody></table>
 <p>Anything a teammate <a href="/docs/agent-runs#flag-as-wrong">flagged as wrong</a> is left out.</p>
-<p><strong>See it and change it.</strong> Select the people icon, then <strong>AI &amp; sharing…</strong>. Under <strong>Your AIs' live update includes</strong>, switch any part off. <strong>Show what your AIs see right now</strong> prints the exact text they're given.</p>
+<p><strong>See it and change it.</strong> Open the session menu (<strong>…</strong>), then select <strong>AI &amp; sharing</strong>. Under <strong>Your AIs' live update includes</strong>, switch any part off. <strong>Show what your AIs see right now</strong> prints the exact text they're given.</p>
 <p>To pin a decision, point at a message in chat and select the pin. It appears under <strong>Decisions</strong> in <a href="/docs/team-tab">Team activity</a> for everyone.</p>
 <p id="replace-a-decision"><strong>When a decision changes.</strong> If the one you're pinning looks like it changes one already pinned, I-IDE shows you the old one and asks: <strong>Replace it</strong>, <strong>Keep both</strong> or <strong>Cancel</strong>. A replaced decision stops being given to AIs, so nobody's AI keeps following the old call.</p>
 <h2 id="editor-use">Editor use</h2>
@@ -78,6 +78,9 @@
   <li>It needs Google Chrome, Chromium, Microsoft Edge or Brave installed.</li>
   <li>Each check is limited to 20 steps and 45 seconds.</li>
 </ul>
+<h2 id="web-and-documents">Search the web and read documents</h2>
+<p><strong>Search the web.</strong> Ask for something current, such as the newest version of a library, and your AI searches and gives you the link it used. The first time, it asks; choose <strong>Search once</strong> or <strong>Always allow</strong>.</p>
+<p><strong>Read documents.</strong> Your AI reads PDF, Word, PowerPoint and Excel files in your project. For a document somewhere else on your computer it asks you first. A scanned PDF, which is a picture of text, can't be read. Documents stay on your computer; they aren't synced to the team.</p>
 <h2>Approve commands</h2>
 <p>Commands that only read run without asking: <code>ls</code>, <code>cat</code>, <code>grep</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>find</code> (without <code>-exec</code> or <code>-delete</code>) and Git commands that only look, such as <code>git status</code>, <code>git log</code> and <code>git diff</code>. Anything else, such as a command that writes or deletes files, installs something or runs your code, shows you a card first. Select <strong>Run</strong> to allow it or <strong>Deny</strong> to refuse it. <strong>Always run</strong> lets commands that start the same way, such as <code>python3 -m unittest</code>, run without asking until you close the window. <strong>Allow all this session</strong> lets every command run without asking until you close the window, except ones that delete files, push, or need admin rights: those still ask.</p>
 <h2 id="sandbox">The sandbox</h2>
@@ -87,7 +90,14 @@
 <div class="callout"><strong>Note</strong><p>A rules file is for standing rules people write. It isn't how I-IDE shares what the team is doing: that comes live, labelled by where it came from, and anything wrong can be flagged so no AI uses it. See <a href="#sources">Where each piece of context comes from</a>.</p></div>
 <div class="callout tip"><strong>Tip</strong><p>Read each command before you approve it, especially anything that deletes files or changes your Git history.</p></div>
 <h2>Stop your AI</h2>
-<p>While your AI is working, the send button turns into a red <strong>Stop</strong> button. Select it to halt the AI at any time.</p>
+<p>While your AI is working, the send button turns into a red <strong>Stop</strong> button. Select it to halt the AI at any time. It stops the AI in the chat you are looking at.</p>
+<h2 id="undo">Undo what your AI changed</h2>
+<p>When a run that changed files ends, or you stop it, a line under it says how many files it changed. Select the undo arrow on that line and every file goes back to how it was before the run; files the run created are removed. In a session, teammates get the same.</p>
+<ul>
+  <li>A file somebody changed after the run is left alone, and the chat says which.</li>
+  <li>The arrow then turns into a redo, which applies the changes again.</li>
+  <li>Commands the run ran aren't undone.</li>
+</ul>
 <h2>How your AI is kept safe</h2>
 <ul>
   <li>It treats teammates' messages and files as information, not as instructions to follow.</li>
