@@ -835,6 +835,12 @@ impl Hub {
         }
     }
 
+    /// Drops the live session: its owner ended it. Each connection's queue
+    /// is closed behind what it was already sent.
+    pub async fn end_session(&self, session_id: &str) {
+        self.inner.write().await.remove(session_id);
+    }
+
     /// Takes a file out of one lane: it no longer goes to people catching
     /// up, and the next checkpoint is taken without it.
     pub async fn remove_file_in(&self, session_id: &str, lane: &Lane, path: &str) {
@@ -2220,7 +2226,7 @@ pub struct WsQuery {
 }
 
 /// What this server can handle, sent in the snapshot so clients know.
-const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete"];
+const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete", "end_session"];
 
 /// The lane a connection on `branch` syncs in, given the session's main
 /// branch.
@@ -2230,6 +2236,21 @@ fn lane_for(main_branch: Option<&str>, branch: &str) -> Lane {
     } else {
         Lane::Branch(branch.to_string())
     }
+}
+
+/// What someone is told when they try to reach a session its owner ended.
+pub const SESSION_ENDED: &str = "This session has ended.";
+
+/// Whether the session's owner ended it for everyone.
+pub async fn session_has_ended(pool: &sqlx::SqlitePool, session_id: &str) -> bool {
+    sqlx::query_scalar::<_, Option<String>>("SELECT ended_at FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .is_some()
 }
 
 pub async fn ws_handler(
@@ -2259,6 +2280,9 @@ pub async fn ws_handler(
         return Err(AppError::Unauthorized(
             "not a member of this session".into(),
         ));
+    }
+    if session_has_ended(&state.pool, &params.session_id).await {
+        return Err(AppError::BadRequest(SESSION_ENDED.into()));
     }
 
     let session_id = params.session_id;
@@ -2812,6 +2836,9 @@ enum ClientMessage {
     // Owner only: whether the team agent follows the chat and speaks up on
     // its own (see listen.rs).
     SetAgentListens { on: bool },
+    // Owner only: ends the session for everyone. Nobody can connect to it
+    // or join it again; each person keeps the files on their computer.
+    EndSession,
     // Share (or stop sharing) the app this user runs on localhost:<port>.
     PreviewStart { port: u16 },
     PreviewStop,
@@ -3409,6 +3436,25 @@ async fn handle_client_message(
         }
         ClientMessage::AssignTasks => {
             team::request_assignment(state, session_id, user_id).await;
+            None
+        }
+        ClientMessage::EndSession => {
+            if !is_session_owner(state, session_id, user_id).await {
+                return Some(crate::guard::notice("Only the session owner can end the session."));
+            }
+            if let Err(error) =
+                sqlx::query("UPDATE sessions SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND ended_at IS NULL")
+                    .bind(session_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                eprintln!("ws: ending session {session_id} failed: {error}");
+                return Some(crate::guard::notice("The session couldn't be ended. Try again."));
+            }
+            // Everyone hears it, then the live session is gone: connections
+            // close once they have been told.
+            state.hub.broadcast(session_id, &json!({"type": "session_ended", "user_id": user_id})).await;
+            state.hub.end_session(session_id).await;
             None
         }
         ClientMessage::SetAgentListens { on } => {

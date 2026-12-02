@@ -130,7 +130,7 @@ pub async fn list_sessions(
     let sessions: Vec<Session> = sqlx::query_as(
         "SELECT s.* FROM sessions s \
          JOIN session_members m ON m.session_id = s.id \
-         WHERE m.user_id = ?",
+         WHERE m.user_id = ? AND s.ended_at IS NULL",
     )
     .bind(&user_id)
     .fetch_all(&state.pool)
@@ -153,6 +153,9 @@ pub async fn join_session(
     let Some((invite_token, owner_id, name)) = session else {
         return Err(AppError::NotFound("session not found".into()));
     };
+    if crate::ws::session_has_ended(&state.pool, &session_id).await {
+        return Err(AppError::BadRequest(crate::ws::SESSION_ENDED.into()));
+    }
     let already_member: Option<(String,)> =
         sqlx::query_as("SELECT user_id FROM session_members WHERE session_id = ? AND user_id = ?")
             .bind(&session_id)
@@ -420,6 +423,9 @@ pub async fn resolve_join_code(
         note_wrong_join_code(&user_id);
         return Err(not_found());
     };
+    if crate::ws::session_has_ended(&state.pool, &session_id).await {
+        return Err(AppError::BadRequest(crate::ws::SESSION_ENDED.into()));
+    }
     Ok(Json(serde_json::json!({ "invite": invite_code(&session_id, invite_token.as_deref()) })))
 }
 
