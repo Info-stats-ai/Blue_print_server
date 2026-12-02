@@ -467,7 +467,7 @@ pub async fn join_page(Path(session_id): Path<String>) -> Response {
          code{{background:#eee;padding:.1rem .3rem;border-radius:4px}}</style></head><body>\
          <h1>Join the session in I</h1>\
          <p><a class=\"button\" href=\"{link}\">Open in I</a></p>\
-         <p>Nothing happened? Make sure I is installed, then paste this into its I-mode panel's Join form: <code>{session_id}</code></p>\
+         <p>Nothing happened? Make sure I is installed, then paste this into its I panel's Join form: <code>{session_id}</code></p>\
          </body></html>"
     ))
     .into_response()

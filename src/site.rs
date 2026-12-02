@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(claims.matches("<article").count(), 1);
         assert!(claims.contains("<title>Function claims | I-IDE Docs</title>"));
         assert!(claims.contains("<a aria-current=\"page\" href=\"/docs/claims\""));
-        assert!(claims.contains("<details open><summary>I-mode extras"));
+        assert!(claims.contains("<details open><summary>I extras"));
         assert_eq!(claims.matches("<details open>").count(), 1);
         assert!(!claims.contains("Tutorial: your first team session</h1>"));
         assert!(claims.contains("<small>Previous</small>"));
