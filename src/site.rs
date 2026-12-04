@@ -23,6 +23,7 @@ const HOME: &str = include_str!("../site/index.html");
 const DOWNLOAD: &str = include_str!("../site/download.html");
 const DOCS: &str = include_str!("../site/docs.html");
 const SIGNIN: &str = include_str!("../site/signin.html");
+const PHONE: &str = include_str!("../site/phone.html");
 
 const DOC_PAGES: &[(&str, &str)] = &[
     ("why-i", include_str!("../site/docs/why-i.html")),
@@ -114,6 +115,8 @@ pub fn page(path: &str) -> Response {
     match path.trim_end_matches('/') {
         "" => indexable(HOME, "/"),
         "/download" => indexable(DOWNLOAD, "/download"),
+        // A session on a phone: reached by a link from the app.
+        "/phone" => html(PHONE),
         "/logo.png" | "/favicon.ico" => (
             [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")],
             LOGO,

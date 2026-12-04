@@ -21,16 +21,40 @@ const TOKEN_TTL_SECONDS: i64 = 60 * 60 * 24 * 7; // 7 days
 pub struct Claims {
     pub sub: String,
     pub exp: usize,
+    /// Set on a pass that is good for one thing only, never on a sign-in:
+    /// "phone:<session id>" lets its holder look in on that session and
+    /// nothing else. See [`phone_session`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// The session a phone pass is for, when `claims` is one.
+pub fn phone_session(claims: &Claims) -> Option<&str> {
+    claims.scope.as_deref()?.strip_prefix("phone:")
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthUser(pub String);
 
+/// How long a link to follow a session on a phone works.
+pub const PHONE_LINK_TTL_SECONDS: i64 = 60 * 60 * 12;
+
 pub fn create_jwt(user_id: &str, secret: &str) -> Result<String, AppError> {
-    let exp = (Utc::now().timestamp() + TOKEN_TTL_SECONDS) as usize;
+    sign(user_id, secret, TOKEN_TTL_SECONDS, None)
+}
+
+/// A pass for `user_id`'s phone: it works for twelve hours, and only to look
+/// in on `session_id`. It is not a sign-in: nothing else accepts it.
+pub fn create_phone_pass(user_id: &str, session_id: &str, secret: &str) -> Result<String, AppError> {
+    sign(user_id, secret, PHONE_LINK_TTL_SECONDS, Some(format!("phone:{session_id}")))
+}
+
+fn sign(user_id: &str, secret: &str, seconds: i64, scope: Option<String>) -> Result<String, AppError> {
+    let exp = (Utc::now().timestamp() + seconds) as usize;
     let claims = Claims {
         sub: user_id.to_string(),
         exp,
+        scope,
     };
     encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes()))
         .map_err(AppError::from)
@@ -131,6 +155,11 @@ pub async fn auth_middleware(
         .ok_or_else(|| AppError::Unauthorized("invalid authorization header".into()))?;
 
     let claims = decode_jwt(token, &state.jwt_secret)?;
+    // A pass made for one thing (a phone looking in on a session) is not a
+    // sign-in.
+    if claims.scope.is_some() {
+        return Err(AppError::Unauthorized("this pass doesn't sign you in".into()));
+    }
 
     req.extensions_mut().insert(AuthUser(claims.sub));
 

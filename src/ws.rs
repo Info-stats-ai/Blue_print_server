@@ -57,6 +57,10 @@ struct Subscriber {
     // Whether this person shares changes with teammates on other branches
     // (as context, never as files). Their choice; on unless they turn it off.
     share_across: bool,
+    // Someone's phone (or another page) looking in: it isn't a place the
+    // person works from, so it never moves their session away from their
+    // computer, and it may only talk and hand a task to that computer.
+    watcher: bool,
 }
 
 /// Which copy of the project's files a connection syncs with. Everyone on
@@ -572,6 +576,31 @@ mod connection_tests {
     }
 
     #[tokio::test]
+    async fn a_phone_looking_in_is_not_a_place_the_person_works_from() {
+        let hub = Hub::new();
+        let mut laptop = hub.add_peer("s", "dave").await;
+        let mut phone = hub.add_watcher("s", "dave").await;
+        assert!(hub.is_watcher("s", phone.id).await && !hub.is_watcher("s", laptop.id).await);
+        // The phone doesn't count as dave being here twice, and closing it
+        // isn't dave leaving.
+        assert_eq!(hub.peer_ids("s").await, vec!["dave".to_string()]);
+        // A task from the phone reaches the laptop only.
+        assert!(hub.send_to_workplaces("s", "dave", &json!({"type": "remote_ask"})).await);
+        assert!(matches!(laptop.rx.recv().await, Some(Message::Text(text)) if text.contains("remote_ask")));
+        assert!(phone.rx.try_recv().is_err(), "the phone doesn't get its own task back");
+        // Opening the session in a new window moves the laptop there, and
+        // leaves the phone looking in.
+        let new_window = hub.add_peer("s", "dave").await;
+        assert_eq!(hub.move_out_others("s", "dave", new_window.id).await, 1);
+        assert!(hub.is_watcher("s", phone.id).await, "the phone is still connected");
+        // With no computer in the session there's nowhere to send a task.
+        let alone = Hub::new();
+        let _only_phone = alone.add_watcher("s", "erin").await;
+        assert!(alone.peer_ids("s").await.is_empty());
+        assert!(!alone.send_to_workplaces("s", "erin", &json!({"type": "remote_ask"})).await);
+    }
+
+    #[tokio::test]
     async fn opening_a_session_in_a_new_window_moves_it_there() {
         let hub = Hub::new();
         let mut old_window = hub.add_peer("s", "dave").await;
@@ -707,6 +736,17 @@ impl Hub {
     }
 
     pub async fn add_peer(&self, session_id: &str, user_id: &str) -> PeerConnection {
+        self.add_connection(session_id, user_id, false).await
+    }
+
+    /// A connection that only looks in (see `Subscriber::watcher`): it gets
+    /// what everyone gets, but the person isn't counted as here because of
+    /// it, and closing it isn't them leaving.
+    pub async fn add_watcher(&self, session_id: &str, user_id: &str) -> PeerConnection {
+        self.add_connection(session_id, user_id, true).await
+    }
+
+    async fn add_connection(&self, session_id: &str, user_id: &str, watcher: bool) -> PeerConnection {
         let mut map = self.inner.write().await;
         let channel = map
             .entry(session_id.to_string())
@@ -743,8 +783,10 @@ impl Hub {
                 track_commits: HashMap::new(),
                 claims: HashMap::new(),
             });
-        channel.peers.insert(user_id.to_string());
-        *channel.connections.entry(user_id.to_string()).or_insert(0) += 1;
+        if !watcher {
+            channel.peers.insert(user_id.to_string());
+            *channel.connections.entry(user_id.to_string()).or_insert(0) += 1;
+        }
         channel.last_activity = Instant::now();
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
@@ -758,9 +800,40 @@ impl Hub {
                 tx,
                 pending: pending.clone(),
                 patches: false,
+                watcher,
             });
         }
         PeerConnection { id, rx, pending }
+    }
+
+    /// Whether this connection only looks in.
+    pub async fn is_watcher(&self, session_id: &str, connection_id: u64) -> bool {
+        let map = self.inner.read().await;
+        map.get(session_id)
+            .and_then(|channel| {
+                let subscribers = channel.subscribers.lock().ok()?;
+                subscribers.iter().find(|subscriber| subscriber.id == connection_id).map(|subscriber| subscriber.watcher)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Sends to the places `user_id` works from (their computer), not to
+    /// their watchers. Returns whether any took it.
+    pub async fn send_to_workplaces(&self, session_id: &str, user_id: &str, value: &serde_json::Value) -> bool {
+        let message = Message::Text(value.to_string().into());
+        let map = self.inner.read().await;
+        let Some(channel) = map.get(session_id) else {
+            return false;
+        };
+        let Ok(subscribers) = channel.subscribers.lock() else {
+            return false;
+        };
+        let mut delivered = false;
+        for subscriber in subscribers.iter().filter(|subscriber| subscriber.user_id == user_id && !subscriber.watcher) {
+            subscriber.pending.fetch_add(1, Ordering::Relaxed);
+            delivered |= subscriber.tx.send(message.clone()).is_ok();
+        }
+        delivered
     }
 
     /// Marks one connection as able to apply file patches.
@@ -1193,7 +1266,7 @@ impl Hub {
         };
         let before = subscribers.len();
         subscribers.retain(|subscriber| {
-            if subscriber.user_id == user_id && subscriber.id != keep {
+            if subscriber.user_id == user_id && subscriber.id != keep && !subscriber.watcher {
                 subscriber.pending.fetch_add(1, Ordering::Relaxed);
                 subscriber.tx.send(message.clone()).ok();
                 false
@@ -2518,6 +2591,12 @@ pub async fn ws_handler(
         .or(params.token.clone())
         .ok_or_else(|| AppError::Unauthorized("missing token".into()))?;
     let claims = decode_jwt(&token, &state.jwt_secret)?;
+    // A phone's pass is good for one session, and only to look in on it,
+    // whatever the connection asks for.
+    let phone_pass = claims.scope.is_some();
+    if phone_pass && crate::auth::phone_session(&claims) != Some(params.session_id.as_str()) {
+        return Err(AppError::Unauthorized("this pass is for another session".into()));
+    }
     let user_id = claims.sub;
 
     let membership: Option<(String,)> =
@@ -2546,10 +2625,17 @@ pub async fn ws_handler(
         .features
         .as_deref()
         .is_some_and(|features| features.split(',').any(|feature| feature.trim() == "zstd_frames"));
+    // A phone looking in asks for "watch"; with a phone's pass it is one
+    // whether it asks or not.
+    let watching = phone_pass
+        || params
+            .features
+            .as_deref()
+            .is_some_and(|features| features.split(',').any(|feature| feature.trim() == "watch"));
     Ok(ws
         .max_message_size(crate::guard::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(crate::guard::MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, session_id, user_id, patches, compressed, params.branch)))
+        .on_upgrade(move |socket| handle_socket(socket, state, session_id, user_id, patches, compressed, params.branch, watching)))
 }
 
 /// A readable name for every member of the session, keyed by user id. Users
@@ -2589,11 +2675,17 @@ async fn handle_socket(
     patches: bool,
     compressed: bool,
     branch: Option<String>,
+    watching: bool,
 ) {
-    let mut connection = state.hub.add_peer(&session_id, &user_id).await;
+    let mut connection = if watching {
+        state.hub.add_watcher(&session_id, &user_id).await
+    } else {
+        state.hub.add_peer(&session_id, &user_id).await
+    };
     // One place per person: joining from another window or computer moves
-    // the session there, so nobody shows up twice (or as two leaders).
-    if user_id != AGENT_USER_ID {
+    // the session there, so nobody shows up twice (or as two leaders). A
+    // phone looking in isn't such a place.
+    if user_id != AGENT_USER_ID && !watching {
         state.hub.move_out_others(&session_id, &user_id, connection.id).await;
     }
     if patches {
@@ -2775,21 +2867,26 @@ async fn handle_socket(
         .is_err()
     {
         state.hub.unsubscribe(&session_id, connection.id).await;
-        state.hub.remove_peer(&session_id, &user_id).await;
+        if !watching {
+            state.hub.remove_peer(&session_id, &user_id).await;
+        }
         return;
     }
 
-    state
-        .hub
-        .broadcast(
-            &session_id,
-            &json!({
-                "type": "peer_joined",
-                "user_id": user_id,
-                "name": peer_names.get(&user_id),
-            }),
-        )
-        .await;
+    // Looking in from a phone isn't joining: nobody is told.
+    if !watching {
+        state
+            .hub
+            .broadcast(
+                &session_id,
+                &json!({
+                    "type": "peer_joined",
+                    "user_id": user_id,
+                    "name": peer_names.get(&user_id),
+                }),
+            )
+            .await;
+    }
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
     ping_interval.tick().await; // first tick fires immediately; consume it so we don't ping right on connect
@@ -2868,6 +2965,10 @@ async fn handle_socket(
     }
 
     state.hub.unsubscribe(&session_id, connection.id).await;
+    if watching {
+        // It was never counted as the person being here.
+        return;
+    }
     if !state.hub.remove_peer(&session_id, &user_id).await {
         // Still connected elsewhere (another window or device): not gone.
         return;
@@ -3181,6 +3282,13 @@ enum ClientMessage {
         #[serde(default)]
         tokens: Option<u64>,
     },
+    // From a person's phone to their own computer: a task for their AI
+    // there, in Ask, Plan or Cloud. Never a mode that runs commands on the
+    // computer with nobody at it.
+    RemoteAsk {
+        text: String,
+        mode: String,
+    },
     // A teammate's verdict on a finished run.
     AgentRunReview {
         user_id: String,
@@ -3427,6 +3535,10 @@ async fn save_agent_run(pool: &sqlx::SqlitePool, session_id: &str, run: &AgentRu
 
 const AGENT_STEP_KINDS: &[&str] = &["plan", "reasoning", "action", "result"];
 const MAX_AGENT_STEP_CHARS: usize = 2_000;
+/// The ways a phone may ask its person's computer to work: none of them
+/// runs commands on that computer.
+const REMOTE_ASK_MODES: &[&str] = &["ask", "plan", "cloud"];
+
 const MAX_AGENT_STEPS_PER_SECOND: u32 = 10;
 const RECENT_AGENT_STEPS: usize = 100;
 
@@ -3460,8 +3572,30 @@ async fn handle_client_message(
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
         return None;
     };
+    // A watcher (someone's phone) talks and hands tasks to its own
+    // computer; nothing else it sends is acted on.
+    let watching = state.hub.is_watcher(session_id, connection_id).await;
+    if watching && !matches!(message, ClientMessage::Chat { .. } | ClientMessage::RemoteAsk { .. }) {
+        return None;
+    }
 
     match message {
+        ClientMessage::RemoteAsk { text, mode } => {
+            if !watching {
+                return None;
+            }
+            let text = crate::guard::clean_chat(&text);
+            let mode = mode.trim().to_lowercase();
+            if text.is_empty() || !REMOTE_ASK_MODES.contains(&mode.as_str()) {
+                return Some(json!({"type": "remote_ask_result", "delivered": false, "reason": "Say what to do, in Ask, Plan or Cloud."}));
+            }
+            let delivered = state
+                .hub
+                .send_to_workplaces(session_id, user_id, &json!({"type": "remote_ask", "text": text, "mode": mode}))
+                .await;
+            let reason = if delivered { "" } else { "Your computer isn't in this session right now. Open I there first." };
+            Some(json!({"type": "remote_ask_result", "delivered": delivered, "reason": reason}))
+        }
         ClientMessage::Chat { text, local_agent, chat_id } => {
             let text = crate::guard::clean_chat(&text);
             if !text.is_empty() {

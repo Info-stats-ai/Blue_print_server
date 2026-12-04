@@ -274,6 +274,20 @@ pub async fn answer_join_request(
 /// someone, same authority anyone already has by just handing the session
 /// id to a person directly — this is a convenience wrapper around that,
 /// not a new permission boundary.
+/// `POST /sessions/{id}/phone-link`: where this person can follow the session
+/// on their phone, as a path on this server. What follows the "#" (the
+/// session and a pass that works for twelve hours) never reaches a server
+/// in a request: the page reads it and connects with it.
+pub async fn phone_link(
+    State(state): State<AppState>,
+    Extension(AuthUser(user_id)): Extension<AuthUser>,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_member(&state, &session_id, &user_id).await?;
+    let pass = crate::auth::create_phone_pass(&user_id, &session_id, &state.jwt_secret)?;
+    Ok(Json(serde_json::json!({ "path": format!("/phone#{session_id}.{pass}") })))
+}
+
 pub async fn invite_to_session(
     State(state): State<AppState>,
     Extension(AuthUser(user_id)): Extension<AuthUser>,
