@@ -80,7 +80,20 @@
 </ul>
 <h2 id="web-and-documents">Search the web and read documents</h2>
 <p><strong>Search the web.</strong> Ask for something current, such as the newest version of a library, and your AI searches and gives you the link it used. The first time, it asks; choose <strong>Search once</strong> or <strong>Always allow</strong>. With your own Claude key, Claude does the search: about 1 cent each.</p>
+<p><strong>Browse the web.</strong> When a list of results isn't enough, your AI opens a browser window of its own and uses it the way you would: it searches, follows links, reads the pages and goes back. You can watch it work. The window has none of your logins, opens beside your editor, and closes when the task ends. The first time in a task, it asks; choose <strong>Browse</strong> or <strong>Always allow</strong>. It needs Chrome, Edge or Brave on your computer, and it opens pages on the public web only.</p>
 <p><strong>Read documents.</strong> Your AI reads PDF, Word, PowerPoint and Excel files in your project. For a document somewhere else on your computer it asks you first. A scanned PDF, which is a picture of text, can't be read. Select a document in your files and it opens as its text.</p>
+<h2 id="cloud">A machine of its own in the cloud</h2>
+<p>For a task that needs installing, building or a long test run, choose <strong>Cloud</strong> in the mode menu under the message box. In Solo, select the cloud machine icon in the status bar. Your AI then works on a copy of your project on a machine in the cloud, and what it changes comes back into your project like any other AI change, to keep or undo.</p>
+<ul>
+  <li>The copy is your project as it is on your computer right now, including work you haven't committed or pushed. No GitHub connection is needed.</li>
+  <li>Secrets stay on your computer: <code>.env</code> files, keys and anything you marked private are never copied.</li>
+  <li>The machine reaches package sites, such as pip, npm and cargo, and nothing else on the internet.</li>
+  <li>A run stops at $1 of Claude usage. At that cap it hands back what it has done so far.</li>
+  <li>A file you changed while the machine worked is never overwritten.</li>
+  <li>In a session, your team sees the run and its steps in Team activity.</li>
+  <li>Stop, or quitting the app, ends the machine and deletes the copy.</li>
+</ul>
+<p>It runs on Claude's hosted agents, with your own Claude key. A small task takes about half a minute and a few cents.</p>
 <h2 id="sandbox">Commands your AI runs</h2>
 <p>Select the shield above the message box to choose how your AI runs commands.</p>
 <table><thead><tr><th>Choice</th><th>What happens</th></tr></thead><tbody>
