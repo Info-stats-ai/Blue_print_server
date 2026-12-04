@@ -122,6 +122,57 @@ async def main():
         check(label, told is not None, [m.get("message") for m in a.inbox if m.get("type") == "notice"])
     check("... and none of those reached Bob", not any(m.get("type") == "file_blob" for m in b.inbox))
 
+    # A file too big for one message goes in parts, and reaches the others in parts.
+    check("The server says it takes files in parts", "file_blob_parts" in (snapshot or {}).get("features", []))
+    part_size = 2 * 1024 * 1024
+    big_path = "docs/deck.pdf"
+    big = b64(os.urandom(5 * 1024 * 1024))
+    pieces = [big[i:i + part_size] for i in range(0, len(big), part_size)]
+
+    def part(path, index):
+        return lambda m: m.get("type") == "file_blob_part" and m.get("path") == path and m.get("index") == index
+
+    async def gather(peer, path, count):
+        got = [await peer.wait(part(path, index), timeout=10.0) for index in range(count)]
+        return got if all(got) else None
+
+    a.inbox.clear(); b.inbox.clear(); c.inbox.clear()
+    for index, piece in enumerate(pieces):
+        await a.send({"type": "file_blob_part", "path": big_path, "hash": digest(big), "index": index, "total": len(pieces), "data": piece})
+    taken = await a.wait(of("file_blob_accepted", big_path), timeout=10.0)
+    check("A 5 MB file sent in parts is taken", taken is not None and taken.get("hash") == digest(big), taken)
+    got = await gather(b, big_path, len(pieces))
+    check(
+        "Bob gets it in parts, in order, and they make the file",
+        got is not None and "".join(p["data"] for p in got) == big and got[0].get("hash") == digest(big)
+        and got[0].get("total") == len(pieces) and got[0].get("user_id") == alice["user_id"],
+    )
+    check("... never as one message too big to carry", not any(m.get("type") == "file_blob" for m in b.inbox))
+    await c.send({"type": "blobs_request"})
+    listed = await c.wait(lambda m: m.get("type") == "session_blobs")
+    files = {f["path"]: f["hash"] for f in (listed or {}).get("files", [])}
+    check("It is one of the team's documents", files.get(big_path) == digest(big), list(files))
+    c.inbox.clear()
+    await c.send({"type": "blob_get", "path": big_path})
+    got = await gather(c, big_path, len(pieces))
+    check("Someone asking for it gets it in parts too", got is not None and "".join(p["data"] for p in got) == big)
+
+    # Parts that don't make the file named are dropped, and said once.
+    a.inbox.clear(); b.inbox.clear()
+    await a.send({"type": "file_blob_part", "path": "docs/skip.pdf", "hash": "x", "index": 0, "total": 3, "data": small})
+    await a.send({"type": "file_blob_part", "path": "docs/skip.pdf", "hash": "x", "index": 2, "total": 3, "data": small})
+    check("A part out of order drops the file", await a.wait(notice("didn't arrive whole")) is not None)
+    await a.send({"type": "file_blob_part", "path": "docs/wrong.pdf", "hash": "not-its-version", "index": 0, "total": 2, "data": small})
+    await a.send({"type": "file_blob_part", "path": "docs/wrong.pdf", "hash": "not-its-version", "index": 1, "total": 2, "data": small})
+    check("Parts that don't add up to the version named are refused", await a.wait(notice("didn't arrive whole")) is not None)
+    await a.send({"type": "file_blob_part", "path": "shop/cart.py", "hash": "x", "index": 0, "total": 2, "data": small})
+    await a.send({"type": "file_blob_part", "path": "shop/cart.py", "hash": "x", "index": 1, "total": 2, "data": small})
+    check("Code isn't sent in parts either, said at the first part", await a.wait(notice("isn't a document or a picture")) is not None)
+    await a.send({"type": "chat", "text": "after parts"})
+    await b.wait(lambda m: m.get("type") == "chat" and m.get("text") == "after parts")
+    check("... said once, not once per part", not any(m.get("type") == "notice" for m in a.inbox), [m.get("message") for m in a.inbox if m.get("type") == "notice"])
+    check("... and none of those reached Bob", not any(m.get("type") in ("file_blob", "file_blob_part") for m in b.inbox))
+
     for peer in (a, b, c):
         await peer.close()
     server.terminate()

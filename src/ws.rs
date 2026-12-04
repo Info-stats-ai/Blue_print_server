@@ -340,9 +340,31 @@ impl AgentRun {
     }
 }
 
+/// A document or picture part of the way in.
+struct PendingBlob {
+    path: String,
+    hash: String,
+    total: usize,
+    next: usize,
+    data: String,
+}
+
+/// What became of one part of a document or picture.
+pub enum BlobPart {
+    /// Taken; more to come.
+    More,
+    /// The last one: here is the whole file, as base64 text.
+    Whole(String),
+    /// Not taken, and why.
+    Refused(String),
+}
+
 #[derive(Clone, Default)]
 pub struct Hub {
     inner: Arc<RwLock<HashMap<String, SessionChannel>>>,
+    // A document or picture arriving in parts, by the connection sending it:
+    // one at a time each, so a connection can't pile them up.
+    blob_parts: Arc<std::sync::Mutex<HashMap<u64, PendingBlob>>>,
     watcher_generations: Arc<RwLock<HashMap<WatcherKey, u64>>>,
     // Single-flight state for blueprint regeneration: a session_id in
     // `blueprint_inflight` has a job running; if another trigger arrives
@@ -848,6 +870,8 @@ impl Hub {
         let Some(channel) = map.get_mut(session_id) else {
             return;
         };
+        // Nobody is on a file that is gone.
+        channel.presence.retain(|_, on| on != path);
         match lane {
             Lane::Main => {
                 channel.files.remove(path);
@@ -989,6 +1013,77 @@ impl Hub {
             && let Ok(mut subscribers) = channel.subscribers.lock()
         {
             subscribers.retain(|subscriber| subscriber.id != connection_id);
+        }
+        // Half of a document it was sending is of no use now.
+        if let Ok(mut pending) = self.blob_parts.lock() {
+            pending.remove(&connection_id);
+        }
+    }
+
+    /// Sends `value` to one connection, in order with what else it is sent.
+    pub async fn send_to_connection(&self, session_id: &str, connection_id: u64, value: &serde_json::Value) -> bool {
+        let message = Message::Text(value.to_string().into());
+        let map = self.inner.read().await;
+        let Some(channel) = map.get(session_id) else {
+            return false;
+        };
+        let Ok(subscribers) = channel.subscribers.lock() else {
+            return false;
+        };
+        match subscribers.iter().find(|subscriber| subscriber.id == connection_id) {
+            Some(subscriber) => {
+                subscriber.pending.fetch_add(1, Ordering::Relaxed);
+                subscriber.tx.send(message).is_ok()
+            }
+            None => false,
+        }
+    }
+
+    /// Takes one part of a document or picture too big for one message.
+    /// Parts come in order, one file at a time per connection; anything
+    /// else drops what was gathered, and the rest of that file is ignored.
+    pub fn take_blob_part(&self, connection_id: u64, path: &str, hash: &str, index: usize, total: usize, data: &str) -> BlobPart {
+        let broken = || BlobPart::Refused(format!("Not shared: {path} didn't arrive whole."));
+        let Ok(mut pending) = self.blob_parts.lock() else {
+            return broken();
+        };
+        if index == 0 {
+            pending.remove(&connection_id);
+            if let Some(reason) = blob_path_refusal(path) {
+                return BlobPart::Refused(reason);
+            }
+            if !(2..=MAX_BLOB_PARTS).contains(&total) {
+                return broken();
+            }
+            pending.insert(
+                connection_id,
+                PendingBlob { path: path.to_string(), hash: hash.to_string(), total, next: 0, data: String::new() },
+            );
+        }
+        // Parts of a file already refused: said once, not once per part.
+        let Some(blob) = pending.get_mut(&connection_id) else {
+            return BlobPart::More;
+        };
+        if blob.path != path || blob.hash != hash || blob.total != total || blob.next != index {
+            pending.remove(&connection_id);
+            return broken();
+        }
+        if blob.data.len() + data.len() > MAX_BLOB_CHARS {
+            pending.remove(&connection_id);
+            return BlobPart::Refused(format!("Not shared: {path} is larger than {} MB.", megabytes(MAX_BLOB_CHARS)));
+        }
+        if data.is_empty() || !is_base64(data) {
+            pending.remove(&connection_id);
+            return broken();
+        }
+        blob.data.push_str(data);
+        blob.next += 1;
+        if blob.next < blob.total {
+            return BlobPart::More;
+        }
+        match pending.remove(&connection_id) {
+            Some(blob) => BlobPart::Whole(blob.data),
+            None => broken(),
         }
     }
 
@@ -1238,11 +1333,16 @@ impl Hub {
     }
 
     /// Records that `user_id` currently has `path` open — Phase 4 presence.
+    /// An empty path means they closed it and are on no file now.
     /// A no-op if the session has no active channel.
     pub async fn set_presence(&self, session_id: &str, user_id: &str, path: String) {
         let mut map = self.inner.write().await;
         if let Some(channel) = map.get_mut(session_id) {
-            channel.presence.insert(user_id.to_string(), path);
+            if path.is_empty() {
+                channel.presence.remove(user_id);
+            } else {
+                channel.presence.insert(user_id.to_string(), path);
+            }
         }
     }
 
@@ -2232,7 +2332,7 @@ pub struct WsQuery {
 }
 
 /// What this server can handle, sent in the snapshot so clients know.
-const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete", "end_session", "file_blob"];
+const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete", "end_session", "file_blob", "file_blob_parts"];
 
 /// The lane a connection on `branch` syncs in, given the session's main
 /// branch.
@@ -2253,13 +2353,32 @@ const BLOB_ENDINGS: &[&str] = &[
     "webp", "bmp", "ico", "tif", "tiff", "heic",
 ];
 
-/// The largest document or picture the team shares, as base64 text: 4 MB of file.
-const MAX_BLOB_CHARS: usize = 4 * 1024 * 1024 * 4 / 3 + 8;
+/// The largest document or picture the team shares, as base64 text: 25 MB of file.
+const MAX_BLOB_CHARS: usize = 25 * 1024 * 1024 * 4 / 3 + 8;
 
-/// Why a document or picture isn't shared, if it isn't: a path outside the
-/// project, a kind of file that holds keys, a kind that isn't a document
-/// or a picture, something too big, or data that isn't base64.
-fn blob_refusal(path: &str, data: &str) -> Option<String> {
+/// The largest that travels as one message: 4 MB of file. Anything bigger
+/// comes and goes in parts.
+const ONE_MESSAGE_BLOB_CHARS: usize = 4 * 1024 * 1024 * 4 / 3 + 8;
+
+/// How much of a document or picture one part carries, as base64 text.
+const BLOB_PART_CHARS: usize = 2 * 1024 * 1024;
+
+/// The most parts one file may come in.
+const MAX_BLOB_PARTS: usize = MAX_BLOB_CHARS / (64 * 1024) + 1;
+
+/// How many MB of file that much base64 text is, for saying a limit.
+fn megabytes(chars: usize) -> usize {
+    chars * 3 / 4 / (1024 * 1024)
+}
+
+fn is_base64(data: &str) -> bool {
+    data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+/// Why a file at this path isn't shared whatever it holds: a path outside
+/// the project, a kind of file that holds keys, or a kind that isn't a
+/// document or a picture.
+fn blob_path_refusal(path: &str) -> Option<String> {
     if !crate::guard::is_safe_relative_path(path) {
         return Some(format!("Not shared: {path} isn't a path inside the project."));
     }
@@ -2270,13 +2389,104 @@ fn blob_refusal(path: &str, data: &str) -> Option<String> {
     if !ending.is_some_and(|ending| BLOB_ENDINGS.contains(&ending.as_str())) {
         return Some(format!("Not shared: {path} isn't a document or a picture."));
     }
-    if data.len() > MAX_BLOB_CHARS {
-        return Some(format!("Not shared: {path} is larger than 4 MB."));
+    None
+}
+
+/// Why a document or picture isn't shared, if it isn't: its path (see
+/// `blob_path_refusal`), something over `max_chars`, or data that isn't base64.
+fn blob_refusal(path: &str, data: &str, max_chars: usize) -> Option<String> {
+    if let Some(reason) = blob_path_refusal(path) {
+        return Some(reason);
     }
-    if data.is_empty() || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
+    if data.len() > max_chars {
+        return Some(format!("Not shared: {path} is larger than {} MB.", megabytes(max_chars)));
+    }
+    if data.is_empty() || !is_base64(data) {
         return Some(format!("Not shared: {path} didn't arrive whole."));
     }
     None
+}
+
+/// A document or picture as the messages that carry it to someone: one
+/// when it fits, otherwise its parts in order.
+fn blob_messages(path: &str, data: &str, hash: &str, size: i64, user_id: &str) -> Vec<serde_json::Value> {
+    if data.len() <= ONE_MESSAGE_BLOB_CHARS {
+        return vec![json!({"type": "file_blob", "path": path, "data": data, "hash": hash, "size": size, "user_id": user_id})];
+    }
+    // Base64 is plain ASCII, so any cut is a whole character.
+    let parts: Vec<&str> =
+        data.as_bytes().chunks(BLOB_PART_CHARS).map(|part| std::str::from_utf8(part).unwrap_or_default()).collect();
+    let total = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            json!({
+                "type": "file_blob_part", "path": path, "hash": hash, "size": size, "user_id": user_id,
+                "index": index, "total": total, "data": part,
+            })
+        })
+        .collect()
+}
+
+/// Stores a document or picture for the session and passes it to the
+/// others in its lane. The reply tells the sender it was taken, or why not.
+async fn share_blob(
+    state: &AppState,
+    session_id: &str,
+    user_id: &str,
+    connection_id: u64,
+    path: String,
+    data: String,
+    max_chars: usize,
+) -> Option<serde_json::Value> {
+    if let Some(reason) = blob_refusal(&path, &data, max_chars) {
+        return Some(crate::guard::notice(&reason));
+    }
+    let lane = state.hub.lane(session_id, connection_id).await;
+    let hash = crate::patch::content_hash(&data);
+    let accepted = json!({"type": "file_blob_accepted", "path": path, "hash": hash});
+    let known: Option<String> = sqlx::query_scalar("SELECT hash FROM session_blobs WHERE session_id = ? AND lane = ? AND path = ?")
+        .bind(session_id)
+        .bind(lane.history_key())
+        .bind(&path)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+    // The team already has exactly this: nothing to store, nobody to tell.
+    if known.as_deref() == Some(hash.as_str()) {
+        return Some(accepted);
+    }
+    let size = data.len() as i64 * 3 / 4;
+    let stored = async {
+        let mut conn = state.pool.acquire().await?;
+        let sealed = crate::store::seal_text(&mut conn, session_id, BLOB_TEXT, &data).await?;
+        sqlx::query(
+            "INSERT INTO session_blobs (session_id, lane, path, content, hash, size, user_id) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(session_id, lane, path) DO UPDATE SET content = excluded.content, hash = excluded.hash, \
+             size = excluded.size, user_id = excluded.user_id, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        )
+        .bind(session_id)
+        .bind(lane.history_key())
+        .bind(&path)
+        .bind(sealed)
+        .bind(&hash)
+        .bind(size)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    if let Err(error) = stored {
+        eprintln!("ws: storing {path} for session {session_id} failed: {error}");
+        return Some(crate::guard::notice(&format!("Not shared: {path} couldn't be stored. Try again.")));
+    }
+    for message in blob_messages(&path, &data, &hash, size, user_id) {
+        state.hub.broadcast_in_lane_except(session_id, &lane, Some(connection_id), &message).await;
+    }
+    Some(accepted)
 }
 
 /// What someone is told when they try to reach a session its owner ended.
@@ -2780,6 +2990,15 @@ enum ClientMessage {
     // is, as base64. Only the newest version is kept.
     FileBlob {
         path: String,
+        data: String,
+    },
+    // One part of a document or picture too big for one message: parts of
+    // `total`, in order from 0, of the file whose version is `hash`.
+    FileBlobPart {
+        path: String,
+        hash: String,
+        index: usize,
+        total: usize,
         data: String,
     },
     // Which documents and pictures the team has, by path and version.
@@ -3493,59 +3712,19 @@ async fn handle_client_message(
             Some(json!({"type": "session_files", "files": files, "truncated": truncated}))
         }
         ClientMessage::FileBlob { path, data } => {
-            if let Some(reason) = blob_refusal(&path, &data) {
-                return Some(crate::guard::notice(&reason));
+            share_blob(state, session_id, user_id, connection_id, path, data, ONE_MESSAGE_BLOB_CHARS).await
+        }
+        ClientMessage::FileBlobPart { path, hash, index, total, data } => {
+            let data = match state.hub.take_blob_part(connection_id, &path, &hash, index, total, &data) {
+                BlobPart::More => return None,
+                BlobPart::Refused(reason) => return Some(crate::guard::notice(&reason)),
+                BlobPart::Whole(data) => data,
+            };
+            // Put together, it has to be the file the sender named.
+            if crate::patch::content_hash(&data) != hash {
+                return Some(crate::guard::notice(&format!("Not shared: {path} didn't arrive whole.")));
             }
-            let lane = state.hub.lane(session_id, connection_id).await;
-            let hash = crate::patch::content_hash(&data);
-            let accepted = json!({"type": "file_blob_accepted", "path": path, "hash": hash});
-            let known: Option<String> = sqlx::query_scalar("SELECT hash FROM session_blobs WHERE session_id = ? AND lane = ? AND path = ?")
-                .bind(session_id)
-                .bind(lane.history_key())
-                .bind(&path)
-                .fetch_optional(&state.pool)
-                .await
-                .ok()
-                .flatten();
-            // The team already has exactly this: nothing to store, nobody to tell.
-            if known.as_deref() == Some(hash.as_str()) {
-                return Some(accepted);
-            }
-            let size = data.len() as i64 * 3 / 4;
-            let stored = async {
-                let mut conn = state.pool.acquire().await?;
-                let sealed = crate::store::seal_text(&mut conn, session_id, BLOB_TEXT, &data).await?;
-                sqlx::query(
-                    "INSERT INTO session_blobs (session_id, lane, path, content, hash, size, user_id) VALUES (?, ?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT(session_id, lane, path) DO UPDATE SET content = excluded.content, hash = excluded.hash, \
-                     size = excluded.size, user_id = excluded.user_id, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                )
-                .bind(session_id)
-                .bind(lane.history_key())
-                .bind(&path)
-                .bind(sealed)
-                .bind(&hash)
-                .bind(size)
-                .bind(user_id)
-                .execute(&mut *conn)
-                .await?;
-                Ok::<_, sqlx::Error>(())
-            }
-            .await;
-            if let Err(error) = stored {
-                eprintln!("ws: storing {path} for session {session_id} failed: {error}");
-                return Some(crate::guard::notice(&format!("Not shared: {path} couldn't be stored. Try again.")));
-            }
-            state
-                .hub
-                .broadcast_in_lane_except(
-                    session_id,
-                    &lane,
-                    Some(connection_id),
-                    &json!({"type": "file_blob", "path": path, "data": data, "hash": hash, "size": size, "user_id": user_id}),
-                )
-                .await;
-            Some(accepted)
+            share_blob(state, session_id, user_id, connection_id, path, data, MAX_BLOB_CHARS).await
         }
         ClientMessage::BlobsRequest => {
             let lane = state.hub.lane(session_id, connection_id).await;
@@ -3579,7 +3758,18 @@ async fn handle_client_message(
             if crate::patch::content_hash(&data) != hash {
                 return Some(crate::guard::notice(&format!("{path} couldn't be read back from the session.")));
             }
-            Some(json!({"type": "file_blob", "path": path, "data": data, "hash": hash, "size": size, "user_id": sender}))
+            let mut messages = blob_messages(&path, &data, &hash, size, &sender);
+            // One message is the reply. Parts go out one after another on
+            // this connection's own line, so they arrive in order.
+            if messages.len() == 1 {
+                return messages.pop();
+            }
+            for message in messages {
+                if !state.hub.send_to_connection(session_id, connection_id, &message).await {
+                    break;
+                }
+            }
+            None
         }
         ClientMessage::AssignTasks => {
             team::request_assignment(state, session_id, user_id).await;
@@ -3968,6 +4158,14 @@ async fn handle_client_message(
                 return Some(crate::guard::notice(&format!(
                     "Not shared live: you're on another branch than the session's main one, so {path} syncs when you save it."
                 )));
+            }
+            // A tab someone left open on a file the team removed must not
+            // bring it back with what that tab still shows. It is the team's
+            // again once someone saves a file of that name.
+            if state.hub.get_file_in(session_id, &Lane::Main, &path).await.is_none()
+                && crate::history::is_removed(&state.pool, session_id, &path, Lane::Main.history_key()).await
+            {
+                return None;
             }
             match state.hub.join_buffer(session_id, user_id, &path).await {
                 Ok(join) => Some(json!({
@@ -4551,6 +4749,29 @@ mod tests {
             hub.get_presence("s1").await.get("alice"),
             Some(&"b.rs".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn nobody_stays_on_a_file_that_was_removed() {
+        let hub = Hub::new();
+        hub.add_peer("s1", "alice").await;
+        hub.add_peer("s1", "bob").await;
+        hub.save_file_in("s1", &Lane::Main, "gone.rs".to_string(), "x".to_string()).await;
+        hub.set_presence("s1", "alice", "gone.rs".to_string()).await;
+        hub.set_presence("s1", "bob", "kept.rs".to_string()).await;
+        hub.remove_file_in("s1", &Lane::Main, "gone.rs").await;
+        let presence = hub.get_presence("s1").await;
+        assert!(presence.get("alice").is_none());
+        assert_eq!(presence.get("bob"), Some(&"kept.rs".to_string()));
+    }
+
+    #[tokio::test]
+    async fn closing_the_file_leaves_nobody_on_it() {
+        let hub = Hub::new();
+        hub.add_peer("s1", "alice").await;
+        hub.set_presence("s1", "alice", "a.rs".to_string()).await;
+        hub.set_presence("s1", "alice", String::new()).await;
+        assert!(hub.get_presence("s1").await.get("alice").is_none());
     }
 
     #[tokio::test]

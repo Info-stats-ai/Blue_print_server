@@ -354,6 +354,33 @@ pub async fn record_removal(pool: &sqlx::SqlitePool, session_id: &str, path: &st
     Ok(())
 }
 
+/// Whether `path` was removed for everyone and nothing of that name has
+/// been shared since. A tab someone left open on it must not bring it back.
+pub async fn is_removed(pool: &sqlx::SqlitePool, session_id: &str, path: &str, branch: &str) -> bool {
+    let removed: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(after_version) FROM file_removals WHERE session_id = ? AND branch = ? AND path = ?")
+            .bind(session_id)
+            .bind(branch)
+            .bind(path)
+            .fetch_one(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(removed) = removed else {
+        return false;
+    };
+    let newest: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(id) FROM file_versions WHERE session_id = ? AND branch = ? AND path = ?")
+            .bind(session_id)
+            .bind(branch)
+            .bind(path)
+            .fetch_one(pool)
+            .await
+            .ok()
+            .flatten();
+    newest.is_none_or(|newest| newest <= removed)
+}
+
 /// Each file of `session_id` on `branch` as it was right after version
 /// `version_id`, and the files first shared after it.
 pub async fn project_at(
@@ -743,11 +770,17 @@ mod tests {
         assert!(record(&pool, "s", "keep.py", "", "k = 2\n", Some("k = 1\n"), "bob", None).await.unwrap());
         let after_removal = newest(pool.clone()).await;
 
+        assert!(is_removed(&pool, "s", "gone.py", "").await, "removed, and nothing of that name since");
+        assert!(!is_removed(&pool, "s", "keep.py", "").await);
+        assert!(!is_removed(&pool, "s", "never.py", "").await);
+        assert!(!is_removed(&pool, "other", "gone.py", "").await, "another session's file of that name isn't");
+
         assert_eq!(paths(pool.clone(), with_both).await, ["gone.py", "keep.py"], "it was there at that moment");
         assert_eq!(paths(pool.clone(), after_removal).await, ["keep.py"], "removed by then: it doesn't come back");
 
         // Written again later: it's part of the project again from that version on.
         assert!(record(&pool, "s", "gone.py", "", "g = 2\n", None, "bob", None).await.unwrap());
+        assert!(!is_removed(&pool, "s", "gone.py", "").await, "shared again: it's one of the team's files");
         let written_again = newest(pool.clone()).await;
         assert_eq!(paths(pool.clone(), written_again).await, ["gone.py", "keep.py"]);
         assert_eq!(paths(pool.clone(), after_removal).await, ["keep.py"], "the moment in between still has it removed");

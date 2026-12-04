@@ -96,6 +96,15 @@ async def main():
     listed = [change.get("path") for change in (joined or {}).get("changes", [])]
     check("... and the session's list of changes no longer names it", gone not in listed and keep in listed, listed)
 
+    # A tab someone left open on the removed file doesn't bring it back.
+    b.inbox.clear()
+    await b.send({"type": "buffer_join", "path": gone})
+    await b.send({"type": "buffer_join", "path": keep})
+    joined_keep = await b.wait(of("buffer_joined", keep))
+    check("Live editing still starts on a file the team has", joined_keep is not None)
+    check("... but not on the removed one", not any(m.get("type") == "buffer_joined" and m.get("path") == gone for m in b.inbox))
+    check("... so it stays removed", gone not in await files_of(c))
+
     # Nothing by that name, or a path outside the project: nothing happens.
     a.inbox.clear(); b.inbox.clear()
     await a.send({"type": "file_delete", "path": gone, "base_hash": digest(v2)})
