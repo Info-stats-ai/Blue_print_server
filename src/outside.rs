@@ -6,12 +6,12 @@
 //!
 //! One Slack workspace and one Jira site, set in the environment:
 //! `SLACK_BOT_TOKEN` and `SLACK_SIGNING_SECRET`; `JIRA_SITE`, `JIRA_EMAIL`,
-//! `JIRA_API_TOKEN` and `JIRA_WEBHOOK_SECRET`.
+//! and `JIRA_API_TOKEN`.
 
 use crate::AppState;
 use crate::ws::AgentRun;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, Mac};
@@ -68,7 +68,7 @@ struct Jira {
     site: String,
     email: String,
     api_token: String,
-    webhook_secret: String,
+
 }
 
 #[derive(Default)]
@@ -81,6 +81,11 @@ struct Inner {
     slack_emails: HashMap<String, (Option<String>, Instant)>,
     /// The workspace the bot token belongs to, and the bot's own user there.
     slack_self: Option<(String, String)>,
+    /// The account this server's Jira key belongs to.
+    jira_self: Option<String>,
+    /// When Jira was last asked whether a comment is real: a brake on
+    /// strangers making this server ask it over and over.
+    jira_asked: VecDeque<Instant>,
 }
 
 /// Where a task was asked, and so where its answer goes.
@@ -126,16 +131,10 @@ impl Outside {
             }))
         })();
         let jira = (|| {
-            let webhook_secret = var("JIRA_WEBHOOK_SECRET")?;
-            if webhook_secret.len() < 16 {
-                eprintln!("jira: JIRA_WEBHOOK_SECRET is too short to keep strangers out: use 16 characters or more");
-                return None;
-            }
             Some(Arc::new(Jira {
                 site: jira_site(&var("JIRA_SITE")?)?,
                 email: var("JIRA_EMAIL")?,
                 api_token: var("JIRA_API_TOKEN")?,
-                webhook_secret,
             }))
         })();
         Self { slack, jira, inner: Default::default() }
@@ -158,6 +157,21 @@ impl Outside {
         while inner.taken.len() > TAKEN_REMEMBERED {
             inner.taken.pop_front();
         }
+        true
+    }
+
+    /// Whether Jira may be asked about one more comment this minute.
+    fn may_ask_jira(&self) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        while inner.jira_asked.front().is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
+            inner.jira_asked.pop_front();
+        }
+        if inner.jira_asked.len() >= JIRA_CHECKS_A_MINUTE {
+            return false;
+        }
+        inner.jira_asked.push_back(Instant::now());
         true
     }
 
@@ -642,21 +656,18 @@ async fn slack_answer(method: &str, sent: Result<reqwest::Response, reqwest::Err
 
 // ---- Jira ----
 
-/// Compared without stopping at the first difference, so the time it takes
-/// says nothing about the secret.
-fn same_bytes(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
-}
+/// The most times a minute Jira is asked whether a comment is real.
+const JIRA_CHECKS_A_MINUTE: usize = 40;
 
-/// `POST /hooks/jira/{secret}`: a Jira webhook for "comment created". Jira
-/// doesn't sign what it sends, so the address itself carries the secret.
-pub async fn jira_webhook(State(state): State<AppState>, Path(secret): Path<String>, body: Bytes) -> Response {
+/// `POST /hooks/jira` (and `/hooks/jira/<anything>`, as first set up): a
+/// Jira webhook for "comment created". Jira doesn't sign what it sends, so
+/// nothing it sends is believed: it only says which comment to look at, and
+/// the comment itself is read from the Jira site with this server's own
+/// key. A made-up call can't put words in anyone's mouth.
+pub async fn jira_webhook(State(state): State<AppState>, body: Bytes) -> Response {
     let Some(jira) = state.outside.jira.clone() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Jira isn't set up on this server.").into_response();
     };
-    if !same_bytes(secret.as_bytes(), jira.webhook_secret.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, "Bad secret.").into_response();
-    }
     let Ok(event) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, "Unexpected payload.").into_response();
     };
@@ -666,37 +677,53 @@ pub async fn jira_webhook(State(state): State<AppState>, Path(secret): Path<Stri
     StatusCode::OK.into_response()
 }
 
+/// A comment's number as Jira gives it: digits, and not many.
+fn is_comment_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 async fn take_jira_comment(state: AppState, jira: Arc<Jira>, event: Value) {
-    let comment = &event["comment"];
-    let Some(task) = jira_task(&jira_text(&comment["body"])) else {
-        return;
-    };
     let Some(issue) = event["issue"]["key"].as_str().filter(|key| is_issue_key(key)).map(str::to_string) else {
         return;
     };
-    if !state.outside.first_time(format!("jira:{issue}:{}", comment["id"].as_str().unwrap_or_default())) {
+    let Some(id) = event["comment"]["id"].as_str().filter(|id| is_comment_id(id)).map(str::to_string) else {
+        return;
+    };
+    // (Checked on what was sent first, so a comment that isn't for I costs
+    // Jira nothing. What is acted on is read from Jira below.)
+    if jira_task(&jira_text(&event["comment"]["body"])).is_none() {
         return;
     }
+    if !state.outside.first_time(format!("jira:{issue}:{id}")) || !state.outside.may_ask_jira() {
+        return;
+    }
+    // The comment as the Jira site has it. One that isn't there was made up.
+    let Some(comment) = jira_get(&state, &jira, &format!("/rest/api/2/issue/{issue}/comment/{id}"), &[]).await else {
+        return;
+    };
     // (This server's own comments are never a task, so it can't answer
     // itself: each starts with a mark no task starts with. Who wrote a
     // comment doesn't tell them apart: on a small team the key this server
     // writes with is often the very person asking.)
+    let Some(task) = jira_task(&jira_text(&comment["body"])) else {
+        return;
+    };
     let author = &comment["author"];
     let account = author["accountId"].as_str().unwrap_or_default();
     let email = match author["emailAddress"].as_str().filter(|email| !email.is_empty()) {
         Some(email) => Some(email.to_string()),
         None if account.is_empty() => None,
+        // Jira often hides emails, but the key's own owner is known.
+        None if jira_self(&state, &jira).await.as_deref() == Some(account) => Some(jira.email.clone()),
         None => jira_get(&state, &jira, "/rest/api/2/user", &[("accountId", account)])
             .await
             .and_then(|user| user["emailAddress"].as_str().map(str::to_string)),
     };
     // What the issue is about goes with the task.
-    let mut fields = event["issue"]["fields"].clone();
-    if !fields["description"].is_string() && !fields["description"].is_object() {
-        if let Some(found) = jira_get(&state, &jira, &format!("/rest/api/2/issue/{issue}"), &[("fields", "summary,description")]).await {
-            fields = found["fields"].clone();
-        }
-    }
+    let fields = jira_get(&state, &jira, &format!("/rest/api/2/issue/{issue}"), &[("fields", "summary,description")])
+        .await
+        .map(|found| found["fields"].clone())
+        .unwrap_or_default();
     let summary = fields["summary"].as_str().unwrap_or_default().trim();
     let description: String = jira_text(&fields["description"]).trim().chars().take(MAX_ABOUT_CHARS).collect();
     let mut text = task;
@@ -707,6 +734,16 @@ async fn take_jira_comment(state: AppState, jira: Arc<Jira>, event: Value) {
         }
     }
     take_task(&state, Place::Jira { issue }, "jira", email, text).await;
+}
+
+async fn jira_self(state: &AppState, jira: &Jira) -> Option<String> {
+    if let Some(known) = state.outside.inner.lock().ok()?.jira_self.clone() {
+        return Some(known);
+    }
+    let me = jira_get(state, jira, "/rest/api/2/myself", &[]).await?;
+    let account = me["accountId"].as_str()?.to_string();
+    state.outside.inner.lock().ok()?.jira_self = Some(account.clone());
+    Some(account)
 }
 
 /// The task in a comment written for I ("I: fix the tests", "/i fix the
@@ -982,8 +1019,9 @@ mod tests {
         assert_eq!(jira_site("https://team.atlassian.net"), Some("https://team.atlassian.net".to_string()));
         assert_eq!(jira_site("http://127.0.0.1:9000/jira"), Some("http://127.0.0.1:9000/jira".to_string()));
         assert_eq!(jira_site("http://team.atlassian.net"), None);
-        assert!(same_bytes(b"0123456789abcdef", b"0123456789abcdef"));
-        assert!(!same_bytes(b"0123456789abcdef", b"0123456789abcdeg"));
-        assert!(!same_bytes(b"short", b"0123456789abcdef"));
+        assert!(is_comment_id("10042") && !is_comment_id("") && !is_comment_id("10042/../x") && !is_comment_id(&"9".repeat(30)));
+        let outside = Outside::default();
+        assert!((0..JIRA_CHECKS_A_MINUTE).all(|_| outside.may_ask_jira()));
+        assert!(!outside.may_ask_jira(), "no more this minute");
     }
 }
