@@ -36,6 +36,9 @@ const EMAIL_KEPT_FOR: Duration = Duration::from_secs(60 * 60);
 const KNOWN_BY_CHARS: usize = 60;
 /// A task's name on the way to the computer and back starts with this.
 const ASK_ID_PREFIX: &str = "o";
+/// How every comment this server writes on a Jira issue starts. No task
+/// starts this way, so the server never takes its own words for one.
+const JIRA_REPLY_MARK: &str = "[I]";
 /// What a computer can say about a task it was handed.
 pub const ASK_STATES: &[&str] = &["started", "refused", "done", "failed"];
 
@@ -78,7 +81,6 @@ struct Inner {
     slack_emails: HashMap<String, (Option<String>, Instant)>,
     /// The workspace the bot token belongs to, and the bot's own user there.
     slack_self: Option<(String, String)>,
-    jira_self: Option<String>,
 }
 
 /// Where a task was asked, and so where its answer goes.
@@ -423,7 +425,10 @@ async fn reply(state: &AppState, place: &Place, text: &str) {
         }
         Place::Jira { issue } => {
             if let Some(jira) = &state.outside.jira {
-                jira_post(state, jira, &format!("/rest/api/2/issue/{issue}/comment"), json!({"body": for_jira(&text)})).await;
+                // Marked as I's own words: they are posted with a person's
+                // key, so without the mark they would read as that person's.
+                let body = format!("{JIRA_REPLY_MARK} {}", for_jira(&text));
+                jira_post(state, jira, &format!("/rest/api/2/issue/{issue}/comment"), json!({"body": body})).await;
             }
         }
     }
@@ -672,12 +677,12 @@ async fn take_jira_comment(state: AppState, jira: Arc<Jira>, event: Value) {
     if !state.outside.first_time(format!("jira:{issue}:{}", comment["id"].as_str().unwrap_or_default())) {
         return;
     }
+    // (This server's own comments are never a task, so it can't answer
+    // itself: each starts with a mark no task starts with. Who wrote a
+    // comment doesn't tell them apart: on a small team the key this server
+    // writes with is often the very person asking.)
     let author = &comment["author"];
     let account = author["accountId"].as_str().unwrap_or_default();
-    // (This server's own comments are never a task: no loops.)
-    if !account.is_empty() && jira_self(&state, &jira).await.as_deref() == Some(account) {
-        return;
-    }
     let email = match author["emailAddress"].as_str().filter(|email| !email.is_empty()) {
         Some(email) => Some(email.to_string()),
         None if account.is_empty() => None,
@@ -704,11 +709,15 @@ async fn take_jira_comment(state: AppState, jira: Arc<Jira>, event: Value) {
     take_task(&state, Place::Jira { issue }, "jira", email, text).await;
 }
 
-/// The task in a comment written for I ("/i fix the tests", "@I plan: ..."),
-/// or `None` for a comment that is just a comment.
+/// The task in a comment written for I ("I: fix the tests", "/i fix the
+/// tests", "@I plan: ..."), or `None` for a comment that is just a comment.
+/// ("I:" is the one to type in Jira itself, where "/" and "@" open menus.)
 fn jira_task(body: &str) -> Option<String> {
     let body = body.trim();
     let head = body.get(..2)?;
+    if head.eq_ignore_ascii_case("i:") {
+        return Some(body[2..].trim().to_string());
+    }
     if !head.eq_ignore_ascii_case("/i") && !head.eq_ignore_ascii_case("@i") {
         return None;
     }
@@ -752,16 +761,6 @@ fn is_issue_key(key: &str) -> bool {
         && project.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !number.is_empty()
         && number.chars().all(|c| c.is_ascii_digit())
-}
-
-async fn jira_self(state: &AppState, jira: &Jira) -> Option<String> {
-    if let Some(known) = state.outside.inner.lock().ok()?.jira_self.clone() {
-        return Some(known);
-    }
-    let me = jira_get(state, jira, "/rest/api/2/myself", &[]).await?;
-    let account = me["accountId"].as_str()?.to_string();
-    state.outside.inner.lock().ok()?.jira_self = Some(account.clone());
-    Some(account)
 }
 
 async fn jira_get(state: &AppState, jira: &Jira, path: &str, query: &[(&str, &str)]) -> Option<Value> {
@@ -843,6 +842,11 @@ mod tests {
         assert_eq!(jira_task("  @I plan: split the checkout"), Some("plan: split the checkout".to_string()));
         assert_eq!(jira_task("/I: do it"), Some("do it".to_string()));
         assert_eq!(jira_task("/i"), Some(String::new()));
+        assert_eq!(jira_task("I: fix the tests"), Some("fix the tests".to_string()));
+        assert_eq!(jira_task("i:ask: why is it slow?"), Some("ask: why is it slow?".to_string()));
+        // What this server writes itself is never a task.
+        assert_eq!(jira_task(&format!("{JIRA_REPLY_MARK} /i fix the tests")), None);
+        assert_eq!(jira_task(&format!("{JIRA_REPLY_MARK} Working on it in Shop Front (Plan).")), None);
         assert_eq!(jira_task("I think this is done"), None);
         assert_eq!(jira_task("/invoice is wrong"), None);
         assert_eq!(jira_task(""), None);
