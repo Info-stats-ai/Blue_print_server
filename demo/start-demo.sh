@@ -141,7 +141,7 @@ PLIST
 }
 rm -rf "$HOME/i-ide/target/demo/IIdeDev.app"
 
-# The real I app for one person: same program, same name and icon.
+# The real I app for one person: same program and icon, named after them.
 copy_real_app() {
   local name=$1
   local app="$HOME/i-ide/target/demo/I.$name.app"
@@ -151,6 +151,12 @@ copy_real_app() {
   cp "$DEMO_APP/Contents/Info.plist" "$app/Contents/Info.plist"
   ln "$DEMO_APP/Contents/MacOS/i-ide" "$app/Contents/MacOS/i-ide" 2>/dev/null || cp "$DEMO_APP/Contents/MacOS/i-ide" "$app/Contents/MacOS/i-ide"
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.iide.I.$name" "$app/Contents/Info.plist"
+  # Each copy under its person's name ("I Alice"), so they can be told apart.
+  shown="I $(printf '%s' "$name" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName $shown" "$app/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleName string $shown" "$app/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $shown" "$app/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $shown" "$app/Contents/Info.plist"
   codesign --force --sign - "$app" >/dev/null 2>&1 || true
   echo "$app"
 }
@@ -207,6 +213,7 @@ JSON
     --env ZED_STATELESS=1 \
     ${KEY_ENV[@]+"${KEY_ENV[@]}"} \
     ${WINDOW_ENV[@]+"${WINDOW_ENV[@]}"} \
+    ${I_MACHINE_SSH_ARGS:+--env I_MACHINE_SSH_ARGS="$I_MACHINE_SSH_ARGS"} \
     --stdout "$home/ide.log" --stderr "$home/ide.log" \
     --args --user-data-dir "$home/data" "$project_dir" "i-ide://i-mode/join/$SESSION.$INVITE"
   # `open` returns before the app's pid is known; find it by its data dir.
