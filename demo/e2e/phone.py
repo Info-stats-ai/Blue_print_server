@@ -105,6 +105,31 @@ async def main():
     leaked = await b.wait(lambda m: m.get("type") == "remote_ask", timeout=0.6)
     check("A teammate never gets someone else's task", leaked is None, leaked)
 
+    # How the task went comes back to the phone, and to nobody else: the
+    # answer is the person's own, whatever they share with the team.
+    check("The task says it is from the phone and carries a name to answer by", bool(task) and task.get("from") == "phone" and bool(task.get("ask_id")), task)
+    await laptop.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "started"})
+    began = await phone.wait(lambda m: m.get("type") == "remote_ask_update")
+    check("The phone hears that its task began", bool(began) and began.get("state") == "started", began)
+    await laptop.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "done", "text": "All 12 tests pass now.", "files": ["shop/cart.py"]})
+    ended = await phone.wait(lambda m: m.get("type") == "remote_ask_update")
+    check(
+        "The AI's answer comes back to the phone with what changed",
+        bool(ended) and ended.get("state") == "done" and ended.get("text") == "All 12 tests pass now." and ended.get("files") == ["shop/cart.py"],
+        ended,
+    )
+    overheard = await b.wait(lambda m: m.get("type") == "remote_ask_update" or "12 tests" in json.dumps(m), timeout=0.6)
+    check("The team never sees that answer", overheard is None, overheard)
+    echoed = await laptop.wait(lambda m: m.get("type") == "remote_ask_update", timeout=0.3)
+    check("Nor does it come back to the computer", echoed is None, echoed)
+    await b.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "done", "text": "Not Alice's AI"})
+    forged = await phone.wait(lambda m: m.get("type") == "remote_ask_update", timeout=0.6)
+    check("A teammate can't answer for someone else's AI", forged is None, forged)
+    await phone.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "done", "text": "From the phone itself"})
+    await laptop.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "finished-ish", "text": "Not a state"})
+    odd = await phone.wait(lambda m: m.get("type") == "remote_ask_update", timeout=0.6)
+    check("A phone's own, and a made-up kind of, update goes nowhere", odd is None, odd)
+
     await phone.send({"type": "remote_ask", "text": "Delete everything", "mode": "agent"})
     refused = await phone.wait(lambda m: m.get("type") == "remote_ask_result")
     check("Only Ask, Plan and Cloud are taken from a phone", bool(refused) and refused.get("delivered") is False, refused)

@@ -836,6 +836,43 @@ impl Hub {
         delivered
     }
 
+    /// The sessions `user_id`'s computer is in right now, the one last
+    /// active first.
+    pub async fn workplace_sessions(&self, user_id: &str) -> Vec<String> {
+        let map = self.inner.read().await;
+        let mut found: Vec<(Instant, String)> = map
+            .iter()
+            .filter(|(_, channel)| {
+                channel
+                    .subscribers
+                    .lock()
+                    .is_ok_and(|subscribers| subscribers.iter().any(|subscriber| subscriber.user_id == user_id && !subscriber.watcher))
+            })
+            .map(|(session_id, channel)| (channel.last_activity, session_id.clone()))
+            .collect();
+        found.sort_by(|left, right| right.0.cmp(&left.0));
+        found.into_iter().map(|(_, session_id)| session_id).collect()
+    }
+
+    /// Sends to the connections of `user_id` that only look in (their
+    /// phone), not to their computer. Returns whether any took it.
+    pub async fn send_to_watchers(&self, session_id: &str, user_id: &str, value: &serde_json::Value) -> bool {
+        let message = Message::Text(value.to_string().into());
+        let map = self.inner.read().await;
+        let Some(channel) = map.get(session_id) else {
+            return false;
+        };
+        let Ok(subscribers) = channel.subscribers.lock() else {
+            return false;
+        };
+        let mut delivered = false;
+        for subscriber in subscribers.iter().filter(|subscriber| subscriber.user_id == user_id && subscriber.watcher) {
+            subscriber.pending.fetch_add(1, Ordering::Relaxed);
+            delivered |= subscriber.tx.send(message.clone()).is_ok();
+        }
+        delivered
+    }
+
     /// Marks one connection as able to apply file patches.
     pub async fn set_patches(&self, session_id: &str, connection_id: u64, patches: bool) {
         let map = self.inner.read().await;
@@ -3289,6 +3326,16 @@ enum ClientMessage {
         text: String,
         mode: String,
     },
+    // From a computer, about a task it was handed from outside: "started",
+    // "refused", "done" or "failed", with the AI's answer and what it changed.
+    RemoteAskUpdate {
+        ask_id: String,
+        state: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        files: Vec<String>,
+    },
     // A teammate's verdict on a finished run.
     AgentRunReview {
         user_id: String,
@@ -3591,10 +3638,26 @@ async fn handle_client_message(
             }
             let delivered = state
                 .hub
-                .send_to_workplaces(session_id, user_id, &json!({"type": "remote_ask", "text": text, "mode": mode}))
+                .send_to_workplaces(session_id, user_id, &json!({"type": "remote_ask", "text": text, "mode": mode, "from": "phone", "ask_id": "phone"}))
                 .await;
             let reason = if delivered { "" } else { "Your computer isn't in this session right now. Open I there first." };
             Some(json!({"type": "remote_ask_result", "delivered": delivered, "reason": reason}))
+        }
+        ClientMessage::RemoteAskUpdate { ask_id, state: said, text, files } => {
+            // A computer saying how a task it was handed is going. That is
+            // for the person who asked, where they asked: Slack, Jira, or
+            // their own phone. The team never sees it.
+            if !crate::outside::ASK_STATES.contains(&said.as_str()) {
+                return None;
+            }
+            let ask_id = trimmed(&ask_id, 40);
+            let text = text.map(|text| crate::guard::clean_chat(&text)).filter(|text| !text.is_empty());
+            let files: Vec<String> = files.iter().map(|path| trimmed(path, 400)).filter(|path| !path.is_empty()).take(20).collect();
+            if !crate::outside::take_update(state, session_id, user_id, &ask_id, &said, text.as_deref(), &files).await {
+                let update = json!({"type": "remote_ask_update", "state": said, "text": text, "files": files});
+                state.hub.send_to_watchers(session_id, user_id, &update).await;
+            }
+            None
         }
         ClientMessage::Chat { text, local_agent, chat_id } => {
             let text = crate::guard::clean_chat(&text);
@@ -4204,6 +4267,8 @@ async fn handle_client_message(
             let run = state.hub.record_agent_run(session_id, run).await?;
             state.hub.broadcast(session_id, &json!({"type": "agent_run", "run": run})).await;
             save_agent_run(&state.pool, session_id, &run).await;
+            // A run started from Slack or Jira answers there too.
+            crate::outside::note_run(state, session_id, &run).await;
             None
         }
         ClientMessage::AgentRunReview { user_id: owner_id, run_id, verdict, note } => {

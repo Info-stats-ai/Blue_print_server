@@ -28,7 +28,7 @@
 .run .note, .run .files { color: var(--muted); font-size: .875rem; padding-left: calc(1em + 8px); overflow-wrap: anywhere; }
 .run .files { font-family: var(--mono); font-size: .8125rem; }
 .chat { display: grid; gap: 10px; }
-.chat p { overflow-wrap: anywhere; }
+.chat p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .chat b { font-weight: 500; color: var(--muted); margin-right: 6px; }
 .empty, .state { color: var(--muted); font-size: .9375rem; }
 .box { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); padding: 10px 0 max(12px, env(safe-area-inset-bottom, 0px)); display: grid; gap: 8px; }
@@ -90,7 +90,7 @@
   };
   let mode = 'team', names = {}, here = new Set(), runs = [], lastStep = {}, chat = [], socket = null, wait = 1000, ended = false;
 
-  const nameOf = (id) => id === 'agent' ? 'Team agent' : (names[id] || 'Someone');
+  const nameOf = (id) => id === 'agent' ? 'Team agent' : id === 'own-ai' ? 'Your AI' : (names[id] || 'Someone');
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const marks = { running: '◌', done: '✓', failed: '✕', stopped: '■' };
 
@@ -160,6 +160,17 @@
       case 'remote_ask_result':
         say(message.delivered ? 'Sent to your computer. Its steps show above.' : message.reason);
         break;
+      case 'remote_ask_update':
+        // How your own task went, from your computer: only you get this.
+        if (message.state === 'started') say('Your AI is on it.');
+        else if (message.state === 'refused') say('Your computer didn\'t start it. There, choose Open on phone in the session menu, then send it again.');
+        else {
+          const changed = (message.files || []).length ? '\nChanged: ' + message.files.slice(0, 8).join(', ') : '';
+          const answer = message.text || (message.state === 'done' ? 'Done.' : 'It didn\'t finish.');
+          chat.push({ sender: 'own-ai', text: answer + changed });
+          say('');
+        }
+        break;
       case 'session_ended':
         ended = true;
         $('state').textContent = 'This session has ended.';
@@ -170,7 +181,7 @@
     }
     draw();
     const feed = $('feed');
-    if (message.type === 'chat') feed.scrollTop = feed.scrollHeight;
+    if (message.type === 'chat' || message.type === 'remote_ask_update') feed.scrollTop = feed.scrollHeight;
   }
 
   function say(text) {

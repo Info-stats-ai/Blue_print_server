@@ -20,6 +20,7 @@ mod listen;
 mod memory;
 mod models;
 mod oauth;
+mod outside;
 mod patch;
 mod preview;
 mod site;
@@ -59,6 +60,8 @@ pub struct AppState {
     // Set when the GitHub App's credentials are configured.
     pub github: Option<std::sync::Arc<github::GithubApp>>,
     pub listen_limits: listen::Limits,
+    // Tasks that come in from Slack and Jira.
+    pub outside: outside::Outside,
 }
 
 #[cfg(test)]
@@ -75,6 +78,7 @@ pub(crate) fn test_state(pool: SqlitePool) -> AppState {
         preview_host: None,
         github: None,
         listen_limits: listen::Limits::default(),
+        outside: outside::Outside::default(),
     }
 }
 
@@ -112,7 +116,9 @@ async fn main() {
         preview_host: std::env::var("PREVIEW_HOST").ok().filter(|host| !host.trim().is_empty()),
         github: github::GithubApp::from_env(),
         listen_limits: listen::Limits::default(),
+        outside: outside::Outside::from_env(),
     };
+    println!("{}", state.outside.describe());
     println!(
         "github app: {}",
         if state.github.is_some() { "configured" } else { "not configured" }
@@ -195,6 +201,8 @@ async fn main() {
     let public_routes = Router::new()
         .route("/ws", get(ws::ws_handler))
         .route("/github/webhook", post(github::webhook))
+        .route("/hooks/slack", post(outside::slack_events))
+        .route("/hooks/jira/{secret}", post(outside::jira_webhook))
         .route("/join/{id}", get(github::join_page))
         .route("/j/{code}", get(handlers::short_join_page))
         .route("/auth/signin", get(site::signin))
