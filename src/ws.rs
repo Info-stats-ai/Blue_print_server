@@ -2865,7 +2865,8 @@ async fn handle_socket(
         "closed_chats": crate::chats::closed(&state, &session_id).await,
         "join_code": crate::handlers::ensure_join_code(&state.pool, &session_id).await,
         "type": "snapshot",
-        "features": SERVER_FEATURES,
+        // What every server does, and what this one is set up for.
+        "features": SERVER_FEATURES.iter().copied().chain(state.github.is_some().then_some("github_app")).collect::<Vec<_>>(),
         "main_branch": branch_map.0,
         "branches": branch_map.1.iter().map(|(user_id, branch)| json!({"user_id": user_id, "branch": branch})).collect::<Vec<_>>(),
         "contracts": contracts,
@@ -3342,6 +3343,14 @@ enum ClientMessage {
         text: Option<String>,
         #[serde(default)]
         files: Vec<String>,
+        // For "needs_ok": the name of the step that waits for a yes.
+        #[serde(default)]
+        id: Option<String>,
+    },
+    // From a phone: yes or no to a step its person's AI is waiting on.
+    RemoteOk {
+        id: String,
+        allow: bool,
     },
     // A teammate's verdict on a finished run.
     AgentRunReview {
@@ -3589,9 +3598,10 @@ async fn save_agent_run(pool: &sqlx::SqlitePool, session_id: &str, run: &AgentRu
 
 const AGENT_STEP_KINDS: &[&str] = &["plan", "reasoning", "action", "result"];
 const MAX_AGENT_STEP_CHARS: usize = 2_000;
-/// The ways a phone may ask its person's computer to work: none of them
-/// runs commands on that computer.
-const REMOTE_ASK_MODES: &[&str] = &["ask", "plan", "cloud"];
+/// The ways a phone may ask its person's computer to work. Agent runs
+/// commands there: each one that needs a yes is asked on the phone, and
+/// carried out only once the phone says so.
+const REMOTE_ASK_MODES: &[&str] = &["ask", "plan", "agent", "cloud"];
 
 const MAX_AGENT_STEPS_PER_SECOND: u32 = 10;
 const RECENT_AGENT_STEPS: usize = 100;
@@ -3629,7 +3639,7 @@ async fn handle_client_message(
     // A watcher (someone's phone) talks and hands tasks to its own
     // computer; nothing else it sends is acted on.
     let watching = state.hub.is_watcher(session_id, connection_id).await;
-    if watching && !matches!(message, ClientMessage::Chat { .. } | ClientMessage::RemoteAsk { .. }) {
+    if watching && !matches!(message, ClientMessage::Chat { .. } | ClientMessage::RemoteAsk { .. } | ClientMessage::RemoteOk { .. }) {
         return None;
     }
 
@@ -3641,7 +3651,7 @@ async fn handle_client_message(
             let text = crate::guard::clean_chat(&text);
             let mode = mode.trim().to_lowercase();
             if text.is_empty() || !REMOTE_ASK_MODES.contains(&mode.as_str()) {
-                return Some(json!({"type": "remote_ask_result", "delivered": false, "reason": "Say what to do, in Ask, Plan or Cloud."}));
+                return Some(json!({"type": "remote_ask_result", "delivered": false, "reason": "Say what to do, in Ask, Plan, Agent or Cloud."}));
             }
             let delivered = state
                 .hub
@@ -3650,15 +3660,34 @@ async fn handle_client_message(
             let reason = if delivered { "" } else { "Your computer isn't in this session right now. Open I there first." };
             Some(json!({"type": "remote_ask_result", "delivered": delivered, "reason": reason}))
         }
-        ClientMessage::RemoteAskUpdate { ask_id, state: said, text, files } => {
+        ClientMessage::RemoteOk { id, allow } => {
+            // A phone's yes or no to a step its person's AI wants to take:
+            // it goes to that person's own computer and nowhere else.
+            if !watching {
+                return None;
+            }
+            let answer = json!({"type": "remote_ok", "id": trimmed(&id, 20), "allow": allow});
+            state.hub.send_to_workplaces(session_id, user_id, &answer).await;
+            None
+        }
+        ClientMessage::RemoteAskUpdate { ask_id, state: said, text, files, id } => {
             // A computer saying how a task it was handed is going. That is
             // for the person who asked, where they asked: Slack, Jira, or
             // their own phone. The team never sees it.
+            if watching {
+                return None;
+            }
+            let text = text.map(|text| crate::guard::clean_chat(&text)).filter(|text| !text.is_empty());
+            // A step waiting for a yes is asked on the person's phone only.
+            if said == "needs_ok" {
+                let ask = json!({"type": "remote_ask_update", "state": "needs_ok", "id": id.map(|id| trimmed(&id, 20)), "text": text});
+                state.hub.send_to_watchers(session_id, user_id, &ask).await;
+                return None;
+            }
             if !crate::outside::ASK_STATES.contains(&said.as_str()) {
                 return None;
             }
             let ask_id = trimmed(&ask_id, 40);
-            let text = text.map(|text| crate::guard::clean_chat(&text)).filter(|text| !text.is_empty());
             let files: Vec<String> = files.iter().map(|path| trimmed(path, 400)).filter(|path| !path.is_empty()).take(20).collect();
             if !crate::outside::take_update(state, session_id, user_id, &ask_id, &said, text.as_deref(), &files).await {
                 let update = json!({"type": "remote_ask_update", "state": said, "text": text, "files": files});
@@ -3890,7 +3919,12 @@ async fn handle_client_message(
         }
         ClientMessage::CatchUpRequest { root } => {
             let lane = state.hub.lane(session_id, connection_id).await;
-            let entries = crate::catchup::manifest(&state.hub.files_in(session_id, &lane).await);
+            // What installs and builds left behind in an older session's
+            // files is never offered: an app that asked for all of it could
+            // not keep up, and got none of the real files.
+            let mut current = state.hub.files_in(session_id, &lane).await;
+            current.retain(|path, _| !crate::guard::is_build_leftover(path));
+            let entries = crate::catchup::manifest(&current);
             let server_root = crate::catchup::root(entries.iter().map(|entry| (entry.path.as_str(), entry.hash.as_str())));
             if root.as_deref() == Some(server_root.as_str()) {
                 return Some(json!({"type": "catch_up_manifest", "up_to_date": true, "root": server_root, "files": []}));
@@ -3901,11 +3935,15 @@ async fn handle_client_message(
             let lane = state.hub.lane(session_id, connection_id).await;
             let current = state.hub.files_in(session_id, &lane).await;
             let mut sent = Vec::new();
+            // Asked for, and not among the team's files: the app says so,
+            // rather than waiting for a file that isn't coming.
+            let mut missing = Vec::new();
             for want in files.into_iter().take(MAX_FETCH_FILES) {
                 let Some(content) = current.get(&want.path) else {
+                    missing.push(want.path);
                     continue;
                 };
-                if crate::guard::file_refusal(&want.path, content).is_some() {
+                if crate::guard::is_build_leftover(&want.path) || crate::guard::file_refusal(&want.path, content).is_some() {
                     continue;
                 }
                 sent.push(json!({
@@ -3914,11 +3952,13 @@ async fn handle_client_message(
                     "parts": crate::catchup::recipe(content, &want.have),
                 }));
             }
-            Some(json!({"type": "catch_up_files", "files": sent}))
+            Some(json!({"type": "catch_up_files", "files": sent, "missing": missing}))
         }
         ClientMessage::FilesRequest => {
             let lane = state.hub.lane(session_id, connection_id).await;
-            let (files, truncated) = files_for_catch_up(state.hub.files_in(session_id, &lane).await);
+            let mut current = state.hub.files_in(session_id, &lane).await;
+            current.retain(|path, _| !crate::guard::is_build_leftover(path));
+            let (files, truncated) = files_for_catch_up(current);
             Some(json!({"type": "session_files", "files": files, "truncated": truncated}))
         }
         ClientMessage::FileBlob { path, data } => {

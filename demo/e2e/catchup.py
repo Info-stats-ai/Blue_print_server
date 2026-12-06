@@ -188,6 +188,16 @@ async def main():
     check(f"For a one-line difference, a sliver of big.py travels ({sent_text} of {len(big)} bytes)", 0 < sent_text < len(big) // 20)
     check("A file the client doesn't have comes whole", got.get("app/cart.py", {}).get("parts") == [{"t": small}])
 
+    # A clicked file that isn't in someone's copy is asked for by name; one
+    # the team doesn't have is named, so the app can say so at once.
+    await b.send({"type": "catch_up_fetch", "files": [{"path": "app/gone.py", "have": []}, {"path": "app/cart.py", "have": []}]})
+    one = await b.wait(lambda m: m.get("type") == "catch_up_files")
+    check(
+        "A file asked for that the team doesn't have is named as missing",
+        bool(one) and one.get("missing") == ["app/gone.py"] and [f["path"] for f in one.get("files", [])] == ["app/cart.py"],
+        one,
+    )
+
     # Now up to date: one fingerprint, one small answer.
     for path, content in rebuilt.items():
         bob_files[path] = content

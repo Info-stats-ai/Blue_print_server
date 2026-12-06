@@ -130,11 +130,31 @@ async def main():
     odd = await phone.wait(lambda m: m.get("type") == "remote_ask_update", timeout=0.6)
     check("A phone's own, and a made-up kind of, update goes nowhere", odd is None, odd)
 
-    await phone.send({"type": "remote_ask", "text": "Delete everything", "mode": "agent"})
+    await phone.send({"type": "remote_ask", "text": "Delete everything", "mode": "shell"})
     refused = await phone.wait(lambda m: m.get("type") == "remote_ask_result")
-    check("Only Ask, Plan and Cloud are taken from a phone", bool(refused) and refused.get("delivered") is False, refused)
+    check("A made-up way of working isn't taken from a phone", bool(refused) and refused.get("delivered") is False, refused)
     slipped = await laptop.wait(lambda m: m.get("type") == "remote_ask", timeout=0.6)
     check("A refused task isn't passed on", slipped is None, slipped)
+
+    # Agent works on the person's computer: what its AI needs a yes for is
+    # asked on the phone, and the phone's answer goes to that computer only.
+    await phone.send({"type": "remote_ask", "text": "Fix the failing test", "mode": "agent"})
+    task = await laptop.wait(lambda m: m.get("type") == "remote_ask")
+    check("An Agent task from the phone reaches the person's computer", bool(task) and task.get("mode") == "agent", task)
+    await phone.wait(lambda m: m.get("type") == "remote_ask_result")
+    await laptop.send({"type": "remote_ask_update", "ask_id": task["ask_id"], "state": "needs_ok", "id": "7", "text": "Run: npm test"})
+    asked = await phone.wait(lambda m: m.get("type") == "remote_ask_update" and m.get("state") == "needs_ok")
+    check("A step that needs a yes is asked on the phone", bool(asked) and asked.get("id") == "7" and asked.get("text") == "Run: npm test", asked)
+    overheard = await b.wait(lambda m: m.get("type") == "remote_ask_update", timeout=0.5)
+    check("The team doesn't see the question", overheard is None, overheard)
+    await phone.send({"type": "remote_ok", "id": "7", "allow": True})
+    told = await laptop.wait(lambda m: m.get("type") == "remote_ok")
+    check("The phone's yes reaches the person's computer", bool(told) and told.get("id") == "7" and told.get("allow") is True, told)
+    elsewhere = await b.wait(lambda m: m.get("type") == "remote_ok", timeout=0.5)
+    check("And nobody else's", elsewhere is None, elsewhere)
+    await b.send({"type": "remote_ok", "id": "7", "allow": True})
+    forged = await laptop.wait(lambda m: m.get("type") == "remote_ok", timeout=0.6)
+    check("A teammate's computer can't say yes for someone else", forged is None, forged)
 
     # A phone only talks and hands over tasks: nothing else it sends is acted on.
     await phone.send({"type": "agent_run", "run_id": "fake", "agent": "My AI", "goal": "Not real", "status": "running", "files": []})

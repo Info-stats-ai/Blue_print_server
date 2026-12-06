@@ -150,6 +150,13 @@ copy_real_app() {
   cp -R "$DEMO_APP/Contents/Resources" "$app/Contents/"
   cp "$DEMO_APP/Contents/Info.plist" "$app/Contents/Info.plist"
   ln "$DEMO_APP/Contents/MacOS/i-ide" "$app/Contents/MacOS/i-ide" 2>/dev/null || cp "$DEMO_APP/Contents/MacOS/i-ide" "$app/Contents/MacOS/i-ide"
+  # DEMO_AS_I=alice leaves that person's copy with the real app's own name
+  # and id ("I"), for when the demo is driven with access granted to I
+  # itself. Not while the real I is open: the two would look the same.
+  if [ "${DEMO_AS_I:-}" = "$name" ]; then
+    echo "$app"
+    return
+  fi
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.iide.I.$name" "$app/Contents/Info.plist"
   # Each copy under its person's name ("I Alice"), so they can be told apart.
   shown="I $(printf '%s' "$name" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"

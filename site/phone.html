@@ -35,6 +35,12 @@
 .modes { display: flex; gap: 6px; }
 .modes button { flex: 1; background: none; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 8px 4px; font: 500 .875rem/1 var(--body); }
 .modes button[aria-pressed="true"] { color: var(--fg); border-color: var(--accent); }
+.asks { display: grid; gap: 10px; }
+.ask { display: grid; gap: 6px; padding-left: 10px; border-left: 2px solid var(--accent); }
+.ask p { font-family: var(--mono); font-size: .875rem; overflow-wrap: anywhere; }
+.ask .answers { display: flex; gap: 8px; }
+.ask button { flex: 1; height: 40px; background: none; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; font: 500 .9375rem/1 var(--body); }
+.ask button.yes { border-color: var(--accent); }
 .send { display: flex; gap: 8px; align-items: flex-end; }
 .send textarea { flex: 1; min-height: 44px; max-height: 30dvh; resize: none; background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; font: 400 1rem/1.4 var(--body); }
 .send button { flex: none; height: 44px; padding: 0 16px; background: var(--cta); color: var(--cta-fg); border: 0; border-radius: 4px; font: 600 1rem/1 var(--body); }
@@ -50,10 +56,12 @@
     <div class="chat" id="chat" hidden></div>
   </div>
   <form class="box" id="box" hidden>
+    <div class="asks" id="asks" aria-live="polite" hidden></div>
     <div class="modes" role="group" aria-label="Who this goes to">
       <button type="button" data-mode="team" aria-pressed="true">Team</button>
       <button type="button" data-mode="ask" aria-pressed="false">Ask</button>
       <button type="button" data-mode="plan" aria-pressed="false">Plan</button>
+      <button type="button" data-mode="agent" aria-pressed="false">Agent</button>
       <button type="button" data-mode="cloud" aria-pressed="false">Cloud</button>
     </div>
     <div class="send">
@@ -86,11 +94,19 @@
     team: 'Message the team…',
     ask: 'Ask your AI about the code…',
     plan: 'What should your AI plan?',
-    cloud: 'A task for your AI on its cloud machine…',
+    agent: 'What should your AI do?',
+    cloud: 'A task for the cloud machine…',
   };
+  const notes = {
+    team: '',
+    agent: 'Your AI works on your computer, which has to be open in this session. It asks here before it runs a command.',
+    cloud: 'Your AI works on a cloud machine. Your computer has to be open in this session.',
+  };
+  // Steps your AI is waiting on a yes for, as { id, text }.
+  let asks = [];
   let mode = 'team', names = {}, here = new Set(), runs = [], lastStep = {}, chat = [], socket = null, wait = 1000, ended = false;
 
-  const nameOf = (id) => id === 'agent' ? 'Team agent' : id === 'own-ai' ? 'Your AI' : (names[id] || 'Someone');
+  const nameOf = (id) => id === 'agent' ? 'Team agent' : id === 'own-ai' ? 'Your AI' : id === 'to-own-ai' ? 'To your AI' : (names[id] || 'Someone');
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const marks = { running: '◌', done: '✓', failed: '✕', stopped: '■' };
 
@@ -162,12 +178,21 @@
         break;
       case 'remote_ask_update':
         // How your own task went, from your computer: only you get this.
-        if (message.state === 'started') say('Your AI is on it.');
+        if (message.state === 'needs_ok') {
+          // Your AI wants to take a step that needs your yes.
+          if (message.id) {
+            asks = asks.filter((ask) => ask.id !== message.id);
+            asks.push({ id: message.id, text: message.text || 'Your AI wants to take a step.' });
+            drawAsks();
+          }
+        } else if (message.state === 'started') say('Your AI is on it.');
         else if (message.state === 'refused') say('Your computer didn\'t start it. There, choose Open on phone in the session menu, then send it again.');
         else {
           const changed = (message.files || []).length ? '\nChanged: ' + message.files.slice(0, 8).join(', ') : '';
           const answer = message.text || (message.state === 'done' ? 'Done.' : 'It didn\'t finish.');
           chat.push({ sender: 'own-ai', text: answer + changed });
+          asks = [];
+          drawAsks();
           say('');
         }
         break;
@@ -182,6 +207,30 @@
     draw();
     const feed = $('feed');
     if (message.type === 'chat' || message.type === 'remote_ask_update') feed.scrollTop = feed.scrollHeight;
+  }
+
+  function drawAsks() {
+    const box = $('asks');
+    box.replaceChildren();
+    for (const ask of asks) {
+      const row = el('div', 'ask');
+      const yes = el('button', 'yes', 'Allow'), no = el('button', '', 'Deny');
+      yes.type = no.type = 'button';
+      yes.addEventListener('click', () => answer(ask.id, true));
+      no.addEventListener('click', () => answer(ask.id, false));
+      const answers = el('div', 'answers');
+      answers.append(yes, no);
+      row.append(el('p', '', ask.text), answers);
+      box.append(row);
+    }
+    box.hidden = !asks.length;
+  }
+
+  function answer(id, allow) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: 'remote_ok', id, allow }));
+    asks = asks.filter((ask) => ask.id !== id);
+    drawAsks();
   }
 
   function say(text) {
@@ -208,7 +257,7 @@
       mode = button.dataset.mode;
       for (const other of document.querySelectorAll('.modes button')) other.setAttribute('aria-pressed', String(other === button));
       $('text').placeholder = placeholders[mode];
-      say(mode === 'team' ? '' : 'This goes to your AI on your computer, which has to be open in this session.');
+      say(mode in notes ? notes[mode] : 'This goes to your AI on your computer, which has to be open in this session.');
     });
   }
   $('box').addEventListener('submit', (event) => {
@@ -218,6 +267,12 @@
     socket.send(JSON.stringify(mode === 'team' ? { type: 'chat', text } : { type: 'remote_ask', text, mode }));
     $('text').value = '';
     if (mode === 'team') say('');
+    else {
+      // What you asked stays in view, above the answer when it comes.
+      chat.push({ sender: 'to-own-ai', text });
+      draw();
+      $('feed').scrollTop = $('feed').scrollHeight;
+    }
   });
   connect();
 })();
