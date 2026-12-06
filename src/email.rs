@@ -9,19 +9,27 @@
 //! which this is a convenience wrapper around, not a replacement for)
 //! keeps working regardless.
 //!
-//! There's no custom URL scheme (`i-ide://join-session/...`) registered
-//! with the OS for this app, so the email can't be a single magic link
-//! that opens the IDE straight into the session — that would need
-//! platform-level URL-scheme registration in the packaged app bundle,
-//! untested and out of scope here. Instead the email carries the same
-//! session id a person would otherwise be copy-pasted, with plain
-//! instructions for where to paste it.
+//! The email carries the session's short link (a web page that opens the
+//! app on the session) and its six-character code, to type under Join in
+//! the app: nothing long to copy.
 
 use anyhow::Context as _;
 use serde_json::json;
 
-/// Sends `invitee_email` an invite to join `session_name` (id
-/// `session_id`), from `inviter_email`, via Resend
+/// What an invite says: who invited, to what, the short link and the code.
+fn invite_text(inviter_email: &str, session_name: &str, join_code: &str, site: &str) -> String {
+    format!(
+        "{inviter_email} invited you to work on \u{201c}{session_name}\u{201d} in I.\n\n\
+         Open this link on a computer that has I installed:\n\n\
+         {}/j/{join_code}\n\n\
+         Or open I, choose Join, and type this code:\n\n\
+         {join_code}\n",
+        site.trim_end_matches('/')
+    )
+}
+
+/// Sends `invitee_email` an invite to join `session_name`, from
+/// `inviter_email`, with the session's short `join_code`, via Resend
 /// (<https://resend.com/docs/api-reference/emails/send-email>). Returns an
 /// error (never a malformed/half-sent request) if `RESEND_API_KEY` or
 /// `INVITE_FROM_EMAIL` aren't set.
@@ -30,20 +38,14 @@ pub async fn send_invite(
     invitee_email: &str,
     inviter_email: &str,
     session_name: &str,
-    session_id: &str,
+    join_code: &str,
 ) -> anyhow::Result<()> {
     let api_key = std::env::var("RESEND_API_KEY").context("RESEND_API_KEY is not set")?;
     let from = std::env::var("INVITE_FROM_EMAIL").context("INVITE_FROM_EMAIL is not set")?;
+    let site = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "https://i-ide.dev".to_string());
 
     let subject = format!("{inviter_email} invited you to \u{201c}{session_name}\u{201d} on I");
-    let text = format!(
-        "{inviter_email} invited you to collaborate on \u{201c}{session_name}\u{201d} in the I IDE.\n\n\
-         Open this link on a computer with the I IDE installed to join:\n\n\
-         i-ide://i-mode/join/{session_id}\n\n\
-         If the link doesn't open the app, choose \u{201c}Join session\u{2026}\u{201d} from the people menu \
-         next to the I switch and paste the link or this invite code:\n\n\
-         {session_id}\n"
-    );
+    let text = invite_text(inviter_email, session_name, join_code, &site);
 
     let response = client
         .post("https://api.resend.com/emails")
@@ -125,4 +127,18 @@ pub async fn send_waitlist_welcome(client: &reqwest::Client, signup: &str) -> an
         anyhow::bail!("email provider rejected the welcome email: {body}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invite_carries_the_short_link_and_code_and_nothing_long() {
+        let text = invite_text("ana@example.test", "Shop Front", "K7QF3M", "https://i-ide.dev/");
+        assert!(text.contains("https://i-ide.dev/j/K7QF3M\n"));
+        assert!(text.contains("type this code:\n\nK7QF3M\n"));
+        assert!(text.contains("ana@example.test invited you to work on \u{201c}Shop Front\u{201d}"));
+        assert!(!text.contains("i-ide://") && text.lines().all(|line| line.len() < 90), "{text}");
+    }
 }

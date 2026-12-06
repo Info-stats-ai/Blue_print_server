@@ -310,13 +310,12 @@ pub async fn invite_to_session(
         .await?;
     let inviter_email = inviter_email.map(|(email,)| email).unwrap_or(user_id);
 
-    email::send_invite(
-        &state.http_client,
-        &payload.email,
-        &inviter_email,
-        &session_name,
-        &invite_code(&session_id, invite_token.as_deref()),
-    )
+    // The short code; the long invite only if no code could be made.
+    let code = match ensure_join_code(&state.pool, &session_id).await {
+        Some(code) => code,
+        None => invite_code(&session_id, invite_token.as_deref()),
+    };
+    email::send_invite(&state.http_client, &payload.email, &inviter_email, &session_name, &code)
     .await
     .map_err(|error| AppError::Internal(error.to_string()))?;
 
