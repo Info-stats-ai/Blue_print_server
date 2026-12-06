@@ -152,7 +152,9 @@ async def main():
     same = "VERSION = '1.0'\n"
     for path, content in (("app/big.py", big), ("app/cart.py", small), ("app/version.py", same)):
         await a.send({"type": "file_save", "path": path, "content": content})
-    await asyncio.sleep(0.5)
+    # (Waited for, not timed: a busy machine takes its time with a big file.)
+    for path in ("app/big.py", "app/cart.py", "app/version.py"):
+        await a.wait(lambda m, path=path: m.get("type") == "file_accepted" and m.get("path") == path, timeout=30)
 
     # Bob has an older big.py (one function changed since), the same
     # version.py, and no cart.py.

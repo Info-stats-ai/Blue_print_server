@@ -48,6 +48,40 @@ pub fn is_sensitive_path(path: &str) -> bool {
     })
 }
 
+/// Folders that installs and builds fill and nobody writes by hand.
+const LEFTOVER_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".cache",
+    ".angular",
+    ".dart_tool",
+    "bower_components",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".gradle",
+    ".idea",
+];
+
+/// A file an install or a build left behind. These never sync, whether or
+/// not the project lists them as ignored: one such folder is thousands of
+/// files, enough to crowd the real ones out of a session and to leave a
+/// teammate's connection behind.
+pub fn is_build_leftover(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']).rev();
+    let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+    name == ".ds_store"
+        || name.ends_with(".tsbuildinfo")
+        || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder.to_ascii_lowercase().as_str()))
+}
+
 /// Why a file may not sync, in words for the person who sent it; `None` when
 /// it may.
 pub fn file_refusal(path: &str, content: &str) -> Option<String> {
@@ -270,6 +304,26 @@ mod tests {
             "see docs/token_handling.md for how access_token rotation works",
         ] {
             assert_eq!(redact_secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_installs_and_builds_leave_behind_never_syncs() {
+        for path in [
+            "node_modules/react/index.js",
+            "web/node_modules/.bin/next",
+            ".next/dev/build-manifest.json",
+            "app/.next/server/chunks/[root-of-the-server]__51225daf._.js",
+            "tsconfig.tsbuildinfo",
+            "src/__pycache__/cart.cpython-312.pyc",
+            ".venv/lib/python3.12/site-packages/requests/api.py",
+            "Node_Modules/x.js",
+            ".DS_Store",
+        ] {
+            assert!(is_build_leftover(path), "{path}");
+        }
+        for path in ["src/app/page.tsx", "package.json", "next.config.ts", "src/next/thing.ts", "docs/node_modules.md", "build/release.sh"] {
+            assert!(!is_build_leftover(path), "{path}");
         }
     }
 

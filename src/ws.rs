@@ -1525,8 +1525,11 @@ impl Hub {
         // Parsed before the lock, same reason as `save_file` — and more
         // pressing here, since this can be N files' worth of parsing in one
         // go (a whole checkpoint's snapshot) rather than just one.
+        // (A session filled with what an install left behind, before such
+        // files were turned away, comes back without it.)
         let parsed: Vec<(String, String, Vec<symbols::Symbol>)> = files
             .into_iter()
+            .filter(|(path, _)| !crate::guard::is_build_leftover(path))
             .map(|(path, content)| {
                 let path_symbols = symbols::extract_symbols(&path, &content);
                 (path, content, path_symbols)
@@ -2556,6 +2559,10 @@ async fn share_blob(
     let lane = state.hub.lane(session_id, connection_id).await;
     let hash = crate::patch::content_hash(&data);
     let accepted = json!({"type": "file_blob_accepted", "path": path, "hash": hash});
+    // (A picture inside an installed package: taken and dropped, as above.)
+    if crate::guard::is_build_leftover(&path) {
+        return Some(accepted);
+    }
     let known: Option<String> = sqlx::query_scalar("SELECT hash FROM session_blobs WHERE session_id = ? AND lane = ? AND path = ?")
         .bind(session_id)
         .bind(lane.history_key())
@@ -3722,6 +3729,12 @@ async fn handle_client_message(
             // outside the project stop here; only the sender hears why.
             if let Some(reason) = crate::guard::file_refusal(&path, &content) {
                 return Some(crate::guard::notice(&reason));
+            }
+            // What an install or a build left behind is taken and dropped:
+            // the sender hears "done" and sends no more of it, and nobody
+            // else gets thousands of files they never asked for.
+            if crate::guard::is_build_leftover(&path) {
+                return Some(json!({"type": "file_accepted", "path": path, "hash": crate::patch::content_hash(&content)}));
             }
             let lane = state.hub.lane(session_id, connection_id).await;
             // A starting point (the committed version, sent the first time
