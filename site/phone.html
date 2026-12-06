@@ -141,7 +141,8 @@
     box.replaceChildren();
     for (const message of chat.slice(-30)) {
       const p = el('p');
-      p.append(el('b', '', nameOf(message.sender)), document.createTextNode(message.text));
+      const plain = String(message.text).replace(/^\s*```.*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+      p.append(el('b', '', nameOf(message.sender)), document.createTextNode(plain));
       if (message.link) {
         const a = el('a', 'act', 'Open the pull request page');
         a.href = message.link;
