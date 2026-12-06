@@ -156,6 +156,24 @@ async def main():
     forged = await laptop.wait(lambda m: m.get("type") == "remote_ok", timeout=0.6)
     check("A teammate's computer can't say yes for someone else", forged is None, forged)
 
+    # A pull request: the phone only asks; the person's computer pushes with
+    # its own git and says where the page is. No code comes through here.
+    await phone.send({"type": "remote_pr"})
+    asked_pr = await laptop.wait(lambda m: m.get("type") == "remote_pr")
+    check("The phone's ask for a pull request reaches the person's computer", asked_pr is not None, asked_pr)
+    not_theirs = await b.wait(lambda m: m.get("type") == "remote_pr", timeout=0.5)
+    check("And nobody else's", not_theirs is None, not_theirs)
+    page = "https://github.com/acme/shop/compare/i/fix-cart-1a2b?expand=1"
+    await laptop.send({"type": "remote_ask_update", "ask_id": "phone", "state": "pr", "text": "Sent as branch i/fix-cart-1a2b.", "link": page})
+    sent_pr = await phone.wait(lambda m: m.get("type") == "remote_ask_update" and m.get("state") == "pr")
+    check("The page for the pull request comes back to the phone", bool(sent_pr) and sent_pr.get("link") == page and "i/fix-cart-1a2b" in (sent_pr.get("text") or ""), sent_pr)
+    await laptop.send({"type": "remote_ask_update", "ask_id": "phone", "state": "pr", "text": "Sent.", "link": "javascript:alert(1)"})
+    unsafe = await phone.wait(lambda m: m.get("type") == "remote_ask_update" and m.get("state") == "pr")
+    check("Only a web page is passed on as the link", bool(unsafe) and unsafe.get("link") is None, unsafe)
+    await b.send({"type": "remote_pr"})
+    from_teammate = await laptop.wait(lambda m: m.get("type") == "remote_pr", timeout=0.6)
+    check("A teammate's computer can't ask for someone else's pull request", from_teammate is None, from_teammate)
+
     # A phone only talks and hands over tasks: nothing else it sends is acted on.
     await phone.send({"type": "agent_run", "run_id": "fake", "agent": "My AI", "goal": "Not real", "status": "running", "files": []})
     fake = await b.wait(lambda m: m.get("type") == "agent_run" and m["run"]["run_id"] == "fake", timeout=0.6)

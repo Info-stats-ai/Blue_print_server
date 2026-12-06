@@ -3432,12 +3432,17 @@ enum ClientMessage {
         // For "needs_ok": the name of the step that waits for a yes.
         #[serde(default)]
         id: Option<String>,
+        // For "pr": the page where the pull request is opened.
+        #[serde(default)]
+        link: Option<String>,
     },
     // From a phone: yes or no to a step its person's AI is waiting on.
     RemoteOk {
         id: String,
         allow: bool,
     },
+    // From a phone: send the last task's files as a pull request.
+    RemotePr,
     // A teammate's verdict on a finished run.
     AgentRunReview {
         user_id: String,
@@ -3725,7 +3730,7 @@ async fn handle_client_message(
     // A watcher (someone's phone) talks and hands tasks to its own
     // computer; nothing else it sends is acted on.
     let watching = state.hub.is_watcher(session_id, connection_id).await;
-    if watching && !matches!(message, ClientMessage::Chat { .. } | ClientMessage::RemoteAsk { .. } | ClientMessage::RemoteOk { .. }) {
+    if watching && !matches!(message, ClientMessage::Chat { .. } | ClientMessage::RemoteAsk { .. } | ClientMessage::RemoteOk { .. } | ClientMessage::RemotePr) {
         return None;
     }
 
@@ -3756,7 +3761,18 @@ async fn handle_client_message(
             state.hub.send_to_workplaces(session_id, user_id, &answer).await;
             None
         }
-        ClientMessage::RemoteAskUpdate { ask_id, state: said, text, files, id } => {
+        ClientMessage::RemotePr => {
+            // A phone asking its person's own computer to send the last
+            // task's files as a branch and say where the pull request is
+            // opened. The push is made there, with that computer's git:
+            // no code and no repository key ever comes through here.
+            if !watching {
+                return None;
+            }
+            let delivered = state.hub.send_to_workplaces(session_id, user_id, &json!({"type": "remote_pr"})).await;
+            (!delivered).then(|| json!({"type": "remote_ask_update", "state": "pr", "text": "Your computer isn't in this session right now. Open I there and try again."}))
+        }
+        ClientMessage::RemoteAskUpdate { ask_id, state: said, text, files, id, link } => {
             // A computer saying how a task it was handed is going. That is
             // for the person who asked, where they asked: Slack, Jira, or
             // their own phone. The team never sees it.
@@ -3768,6 +3784,13 @@ async fn handle_client_message(
             if said == "needs_ok" {
                 let ask = json!({"type": "remote_ask_update", "state": "needs_ok", "id": id.map(|id| trimmed(&id, 20)), "text": text});
                 state.hub.send_to_watchers(session_id, user_id, &ask).await;
+                return None;
+            }
+            // How sending a pull request went, with the page to open it on.
+            if said == "pr" {
+                let link = link.filter(|link| link.starts_with("https://") && link.len() <= 4000 && !link.chars().any(char::is_control));
+                let told = json!({"type": "remote_ask_update", "state": "pr", "text": text, "link": link});
+                state.hub.send_to_watchers(session_id, user_id, &told).await;
                 return None;
             }
             if !crate::outside::ASK_STATES.contains(&said.as_str()) {

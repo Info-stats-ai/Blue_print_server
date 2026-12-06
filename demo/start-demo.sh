@@ -60,6 +60,23 @@ print(bytes(entry[1]).decode() if entry else "")
 ' "$CREDENTIALS")
 fi
 
+# An xAI key in the server's .env (a line XAI_API_KEY=...) goes to the demo
+# apps as well, and their AI then runs on Grok. DEMO_MODEL picks another
+# ("provider/model"). Like the key above: process env only, never printed.
+IDE_XAI_KEY=""
+if [ -f "$SERVER_DIR/.env" ]; then
+  IDE_XAI_KEY=$(python3 -I -c '
+import sys
+for line in open(sys.argv[1]):
+    name, sep, value = line.strip().partition("=")
+    if sep and name.strip().removeprefix("export ").strip() == "XAI_API_KEY":
+        print(value.strip().strip("\"'"'"'"))
+' "$SERVER_DIR/.env" | tail -1)
+fi
+if [ -z "${DEMO_MODEL:-}" ]; then
+  if [ -n "$IDE_XAI_KEY" ]; then DEMO_MODEL="x_ai/grok-4.7"; else DEMO_MODEL="anthropic/claude-sonnet-5-5"; fi
+fi
+
 cd "$SERVER_DIR"
 if [ -n "$IDE_ANTHROPIC_KEY" ]; then export ANTHROPIC_API_KEY="$IDE_ANTHROPIC_KEY"; fi
 # A throwaway publish token for this local demo only, so built extension
@@ -73,7 +90,8 @@ unset ANTHROPIC_API_KEY
 # profiles can't see; give each demo app the same key the server got.
 KEY_ENV=()
 if [ -n "$IDE_ANTHROPIC_KEY" ]; then KEY_ENV=(--env ANTHROPIC_API_KEY="$IDE_ANTHROPIC_KEY"); fi
-unset IDE_ANTHROPIC_KEY
+if [ -n "$IDE_XAI_KEY" ]; then KEY_ENV+=(--env XAI_API_KEY="$IDE_XAI_KEY"); fi
+unset IDE_ANTHROPIC_KEY IDE_XAI_KEY
 echo $! >"$STATE/server.pid"
 cd "$DEMO"
 for _ in $(seq 1 60); do
@@ -203,12 +221,12 @@ launch() {
   cp -R "$DEMO/$PROJECT" "$project_dir"
   # A git repo, like a real project, so the IDE shows changes.
   (cd "$project_dir" && git init -q && git add -A && git -c user.name=demo -c user.email=demo@example.test commit -qm "Start" ) >/dev/null 2>&1 || true
-  cat >"$home/data/config/settings.json" <<'JSON'
+  cat >"$home/data/config/settings.json" <<JSON
 {
   "collab_mode": "multi",
   "session": { "trust_all_worktrees": true },
   "extend_comment_on_newline": false,
-  "agent": { "default_model": { "provider": "anthropic", "model": "claude-sonnet-5-5" } }
+  "agent": { "default_model": { "provider": "${DEMO_MODEL%%/*}", "model": "${DEMO_MODEL#*/}" } }
 }
 JSON
   # Linked, not copied, so the demo windows see your saved AI keys.
