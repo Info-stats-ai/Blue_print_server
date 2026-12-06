@@ -193,6 +193,10 @@ struct SessionChannel {
     // The same in git's terms, for someone on a branch of their own:
     // commits ahead of the session's main branch, and behind it.
     track_commits: HashMap<String, [u32; 2]>,
+    // What each person says their branch holds that main doesn't: file
+    // names by how far along they are, and the newest commits. Only what
+    // they chose to show (see `BranchWork`).
+    track_work: HashMap<String, BranchWork>,
     // The latest agent steps people shared, oldest first, for late joiners.
     agent_steps: std::collections::VecDeque<serde_json::Value>,
     // The latest agent runs, oldest first: each task an agent took on, how it
@@ -781,6 +785,7 @@ impl Hub {
                 agent_activity: HashMap::new(),
                 track: HashMap::new(),
                 track_commits: HashMap::new(),
+                track_work: HashMap::new(),
                 claims: HashMap::new(),
             });
         if !watcher {
@@ -1235,6 +1240,7 @@ impl Hub {
             channel.agent_activity.remove(user_id);
             channel.track.remove(user_id);
             channel.track_commits.remove(user_id);
+            channel.track_work.remove(user_id);
             channel.claims.remove(user_id);
             channel
                 .last_seen_total_messages
@@ -2317,7 +2323,15 @@ impl Hub {
 
     /// Records how one person's copy compares with main. False when it is
     /// what was already known, so nothing needs telling.
-    pub async fn set_track(&self, session_id: &str, user_id: &str, ahead: u32, behind: u32, commits: Option<[u32; 2]>) -> bool {
+    pub async fn set_track(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        ahead: u32,
+        behind: u32,
+        commits: Option<[u32; 2]>,
+        work: Option<BranchWork>,
+    ) -> bool {
         let mut map = self.inner.write().await;
         let Some(channel) = map.get_mut(session_id) else {
             return false;
@@ -2327,7 +2341,16 @@ impl Hub {
             Some(commits) => channel.track_commits.insert(user_id.to_string(), commits),
             None => channel.track_commits.remove(user_id),
         };
-        files_changed || commits_before != commits
+        let work_before = match work.clone() {
+            Some(work) => channel.track_work.insert(user_id.to_string(), work),
+            None => channel.track_work.remove(user_id),
+        };
+        files_changed || commits_before != commits || work_before != work
+    }
+
+    pub async fn get_track_work(&self, session_id: &str) -> HashMap<String, BranchWork> {
+        let map = self.inner.read().await;
+        map.get(session_id).map(|channel| channel.track_work.clone()).unwrap_or_default()
     }
 
     pub async fn get_track_commits(&self, session_id: &str) -> HashMap<String, [u32; 2]> {
@@ -2446,6 +2469,64 @@ pub struct WsQuery {
 
 /// What this server can handle, sent in the snapshot so clients know.
 const SERVER_FEATURES: &[&str] = &["file_patch", "branches", "context_safeguards", "catch_up", "zstd_frames", "claim_requests", "file_delete", "end_session", "file_blob", "file_blob_parts"];
+
+/// What someone's git branch holds that main doesn't, as their own computer
+/// reads it from git: no GitHub involved. File names by how far along they
+/// are, and the newest commits' first lines. Track draws it on their line.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct BranchWork {
+    /// In a commit on the branch.
+    #[serde(default)]
+    pub committed: Vec<String>,
+    /// Staged for the next commit.
+    #[serde(default)]
+    pub staged: Vec<String>,
+    /// Changed, not staged.
+    #[serde(default)]
+    pub changed: Vec<String>,
+    /// The newest commits not in main, newest first.
+    #[serde(default)]
+    pub log: Vec<String>,
+}
+
+impl BranchWork {
+    const MAX_FILES: usize = 30;
+    const MAX_COMMITS: usize = 8;
+
+    fn is_empty(&self) -> bool {
+        self.committed.is_empty() && self.staged.is_empty() && self.changed.is_empty() && self.log.is_empty()
+    }
+
+    /// Kept short and plain: secret-looking files are never named, and a
+    /// commit's first line goes through the same masking as chat.
+    fn cleaned(self) -> Self {
+        let paths = |paths: Vec<String>| -> Vec<String> {
+            paths
+                .into_iter()
+                .filter(|path| {
+                    !path.is_empty()
+                        && path.len() <= 300
+                        && !path.chars().any(char::is_control)
+                        && !crate::guard::is_sensitive_path(path)
+                        && !crate::guard::is_build_leftover(path)
+                })
+                .take(Self::MAX_FILES)
+                .collect()
+        };
+        Self {
+            committed: paths(self.committed),
+            staged: paths(self.staged),
+            changed: paths(self.changed),
+            log: self
+                .log
+                .into_iter()
+                .map(|line| crate::guard::clean_chat(line.lines().next().unwrap_or_default()).chars().take(120).collect::<String>())
+                .filter(|line| !line.trim().is_empty())
+                .take(Self::MAX_COMMITS)
+                .collect(),
+        }
+    }
+}
 
 /// The lane a connection on `branch` syncs in, given the session's main
 /// branch.
@@ -2788,6 +2869,7 @@ async fn handle_socket(
     let agent_activity = state.hub.get_agent_activity(&session_id).await;
     let track = state.hub.get_track(&session_id).await;
     let track_commits = state.hub.get_track_commits(&session_id).await;
+    let track_work = state.hub.get_track_work(&session_id).await;
     state
         .hub
         .seed_agent_steps_if_empty(&session_id, remembered_agent_steps(&state.pool, &session_id).await)
@@ -2884,6 +2966,7 @@ async fn handle_socket(
         "agent_activity": agent_activity,
         "track": track,
         "track_commits": track_commits,
+        "track_work": track_work,
         "agent_steps": agent_steps,
         "agent_runs": agent_runs,
         "decisions": decisions,
@@ -3278,7 +3361,8 @@ enum ClientMessage {
     },
     // How this person's copy compares with main, for Track: how many files
     // aren't in main yet and how many in main they haven't taken. Counts
-    // only, never names.
+    // only; names come in `work`, and only from someone who shows their
+    // changes to the team.
     Track {
         #[serde(default)]
         ahead: u32,
@@ -3287,6 +3371,8 @@ enum ClientMessage {
         // On a git branch of their own: commits ahead of main, and behind.
         #[serde(default)]
         commits: Option<[u32; 2]>,
+        #[serde(default)]
+        work: Option<BranchWork>,
     },
     // What this user's AI agent is doing, so everyone (and every other
     // agent) knows who is working on what. `None` status clears it.
@@ -4144,15 +4230,16 @@ async fn handle_client_message(
             team::assign_task(state, session_id, user_id, &id, assignee.as_deref()).await;
             None
         }
-        ClientMessage::Track { ahead, behind, commits } => {
+        ClientMessage::Track { ahead, behind, commits, work } => {
             let (ahead, behind) = (ahead.min(9_999), behind.min(9_999));
             let commits = commits.map(|[ahead, behind]| [ahead.min(9_999), behind.min(9_999)]);
-            if state.hub.set_track(session_id, user_id, ahead, behind, commits).await {
+            let work = work.map(BranchWork::cleaned).filter(|work| !work.is_empty());
+            if state.hub.set_track(session_id, user_id, ahead, behind, commits, work.clone()).await {
                 state
                     .hub
                     .broadcast(
                         session_id,
-                        &json!({"type": "track", "user_id": user_id, "ahead": ahead, "behind": behind, "commits": commits}),
+                        &json!({"type": "track", "user_id": user_id, "ahead": ahead, "behind": behind, "commits": commits, "work": work}),
                     )
                     .await;
             }

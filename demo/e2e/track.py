@@ -77,6 +77,28 @@ async def main():
     back = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"])
     check("Back on main, the commit numbers go away", back is not None and back.get("commits") is None, back)
 
+    # What the branch holds, as that person's own computer reads it from git:
+    # each file by how far along it is, and the newest commits. No GitHub.
+    work = {
+        "committed": ["shop/shipping.py"],
+        "staged": ["shop/returns.py"],
+        "changed": ["shop/cart.py", ".env", "node_modules/left-pad/index.js"],
+        "log": ["Express delivery fee\nA longer explanation nobody asked for"],
+    }
+    await b.send({"type": "track", "ahead": 1, "behind": 0, "commits": [1, 0], "work": work})
+    told = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"] and m.get("work"))
+    held = (told or {}).get("work") or {}
+    check("A branch's files are told by how far along each is", held.get("committed") == ["shop/shipping.py"] and held.get("staged") == ["shop/returns.py"], told)
+    check("Secret-looking files and build leftovers are never named", held.get("changed") == ["shop/cart.py"], told)
+    check("A commit is told by its first line", held.get("log") == ["Express delivery fee"], told)
+    await a.close()
+    a = Peer("alice", alice["token"], session)
+    late = await a.connect()
+    check("A late joiner gets what each branch holds", ((late or {}).get("track_work") or {}).get(bob["user_id"], {}).get("staged") == ["shop/returns.py"], late and late.get("track_work"))
+    await b.send({"type": "track", "ahead": 1, "behind": 0, "commits": [1, 0]})
+    cleared = await a.wait(lambda m: m.get("type") == "track" and m.get("user_id") == bob["user_id"])
+    check("Someone who stops showing their changes is no longer listed", cleared is not None and cleared.get("work") is None, cleared)
+
     # Someone who leaves takes their comparison with them.
     await b.close()
     await asyncio.sleep(0.5)
