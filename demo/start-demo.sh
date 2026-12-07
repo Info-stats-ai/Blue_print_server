@@ -202,6 +202,9 @@ out' 2>/dev/null || true)
     DEMO_WINDOW_SIZE=${LAPTOP##* }
   fi
 fi
+# DEMO_APP_ENV="NAME=value OTHER=value" hands extra settings to each demo app:
+# a proxy to cut its connection through in a test, say.
+for setting in ${DEMO_APP_ENV:-}; do KEY_ENV+=(--env "$setting"); done
 WINDOW_ENV=()
 if [ -n "${DEMO_WINDOW_POSITION:-}" ] && [ -n "${DEMO_WINDOW_SIZE:-}" ]; then
   WINDOW_ENV=(--env ZED_WINDOW_POSITION="$DEMO_WINDOW_POSITION" --env ZED_WINDOW_SIZE="$DEMO_WINDOW_SIZE")
