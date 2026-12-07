@@ -1,0 +1,14 @@
+Most teams write code with AI helpers now. The trouble starts when five people, and five AIs, all change the same project at once. Nobody knows who touched what.
+This is I. It's a code editor built for exactly that. Alice and Bob are in the same project, at the same time, and each of them has an AI of their own.
+Alice asks her AI to lower the free shipping limit. At the same moment, Bob asks his to add gift notes to orders. Two AIs, one project.
+Nobody has to ask what the other one is doing. Team activity shows every step, on both screens, as it happens. And the finished files land in each other's copy by themselves.
+Every file shows who is working in it, a person or an AI. So two of them never write over each other.
+And here's what other editors miss. Bob's AI changed a function that other code still calls. I caught it on the spot, named the exact line, and ran the tests on its own.
+Some jobs are too heavy for a laptop. So Alice picks Cloud. Her AI gets a fresh machine, with a copy of the project. It can install what it needs and run the tests for as long as it takes, while her own computer stays free.
+Bob can watch that too, step by step. And if the Wi-Fi drops, or the lid closes, the machine just keeps working. It stops by itself at the spending limit Alice set.
+When it's done, the changes come back with proof: which tests ran on the machine, and whether they passed. The price is right there. Seven cents.
+Track puts the whole team on one tree. Who is on which branch, and what they've changed but not shared yet.
+When the work is ready, one click sends it to GitHub as a pull request. It goes straight from Alice's own computer. Nobody else gets a key to the code.
+Away from your desk? Open the session on your phone, give your AI a task, and say yes or no when it asks.
+Through all of it, your code and your keys stay on your own computer.
+One project. The whole team. Every AI in step. That's I.

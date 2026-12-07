@@ -1,0 +1,289 @@
+[
+ {
+  "voice": "n1",
+  "pad": 1.6,
+  "title": [
+   "Five people. Five AIs. One project.",
+   "Who touched what?"
+  ]
+ },
+ {
+  "voice": "n2",
+  "pad": 2.6,
+  "caption": "I: one project, the whole team, an AI for each person",
+  "views": [
+   {
+    "src": "a",
+    "t0": 4,
+    "t1": 22,
+    "note": "leads the session"
+   },
+   {
+    "src": "b",
+    "t0": 4,
+    "t1": 22,
+    "note": "teammate"
+   }
+  ]
+ },
+ {
+  "voice": "n3",
+  "pad": 3.0,
+  "caption": "Two people give their AIs a job at the same moment",
+  "views": [
+   {
+    "src": "a",
+    "t0": 24,
+    "t1": 62,
+    "crop": [
+     0.36,
+     0,
+     1,
+     1
+    ]
+   },
+   {
+    "src": "b",
+    "t0": 30,
+    "t1": 62,
+    "crop": [
+     0.36,
+     0,
+     1,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n4",
+  "pad": 3.4,
+  "caption": "Team activity: every step, on both screens, as it happens",
+  "views": [
+   {
+    "src": "a",
+    "t0": 56,
+    "t1": 100,
+    "crop": [
+     0,
+     0,
+     0.5,
+     1
+    ]
+   },
+   {
+    "src": "b",
+    "t0": 56,
+    "t1": 100,
+    "crop": [
+     0,
+     0,
+     0.5,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n5",
+  "pad": 2.6,
+  "caption": "Every file shows who is in it: a person, or an AI",
+  "views": [
+   {
+    "src": "a",
+    "t0": 100,
+    "t1": 118,
+    "crop": [
+     0,
+     0.02,
+     0.36,
+     0.62
+    ]
+   },
+   {
+    "src": "b",
+    "t0": 100,
+    "t1": 118,
+    "crop": [
+     0,
+     0.02,
+     0.36,
+     0.62
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n6",
+  "pad": 3.6,
+  "caption": "A change that breaks other code is caught on the spot",
+  "views": [
+   {
+    "src": "b",
+    "t0": 104,
+    "t1": 136,
+    "crop": [
+     0.15,
+     0.03,
+     0.5,
+     0.78
+    ]
+   },
+   {
+    "src": "a",
+    "t0": 104,
+    "t1": 136,
+    "crop": [
+     0.15,
+     0.03,
+     0.5,
+     0.78
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n7",
+  "pad": 2.6,
+  "caption": "Cloud: the AI works on a machine of its own",
+  "views": [
+   {
+    "src": "a",
+    "t0": 141,
+    "t1": 182,
+    "crop": [
+     0.36,
+     0,
+     1,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n8",
+  "pad": 3.0,
+  "caption": "The team watches it live. It survives a closed lid, and stops at your limit",
+  "views": [
+   {
+    "src": "a",
+    "t0": 178,
+    "t1": 208,
+    "crop": [
+     0.787,
+     0.18,
+     1,
+     1
+    ]
+   },
+   {
+    "src": "b",
+    "t0": 178,
+    "t1": 210,
+    "crop": [
+     0,
+     0,
+     0.5,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n9",
+  "pad": 3.6,
+  "caption": "Back with proof: what was tested, and what it cost",
+  "views": [
+   {
+    "src": "a",
+    "t0": 214,
+    "t1": 226,
+    "crop": [
+     0.787,
+     0.3,
+     1,
+     1
+    ]
+   },
+   {
+    "src": "a",
+    "t0": 214,
+    "t1": 226,
+    "crop": [
+     0.155,
+     0.03,
+     0.36,
+     0.56
+    ],
+    "label": "Alice's Team activity"
+   }
+  ]
+ },
+ {
+  "voice": "n10",
+  "pad": 3.4,
+  "caption": "Track: who is on which branch, and what they changed",
+  "views": [
+   {
+    "src": "a",
+    "t0": 250,
+    "t1": 261,
+    "crop": [
+     0.15,
+     0.03,
+     0.8,
+     0.6
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n11",
+  "pad": 3.0,
+  "caption": "A pull request in one click, from your own computer",
+  "views": [
+   {
+    "src": "a",
+    "t0": 227,
+    "t1": 238,
+    "crop": [
+     0.787,
+     0.52,
+     1,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "voice": "n12",
+  "pad": 3.0,
+  "caption": "On your phone: hand over a task, say yes or no",
+  "views": [
+   {
+    "src": "img",
+    "path": "phone.png",
+    "label": "Your phone"
+   }
+  ]
+ },
+ {
+  "voice": "n13",
+  "pad": 2.0,
+  "title": [
+   "Your code and your keys",
+   "stay on your own computer."
+  ],
+  "accent": true
+ },
+ {
+  "voice": "n14",
+  "pad": 3.2,
+  "title": [
+   "I",
+   "Build it together.",
+   "i-ide.dev"
+  ],
+  "accent": true
+ }
+]
