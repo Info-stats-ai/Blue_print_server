@@ -202,6 +202,8 @@ out' 2>/dev/null || true)
     DEMO_WINDOW_SIZE=${LAPTOP##* }
   fi
 fi
+# DEMO_SOLO=1 opens each person in Solo instead of in the session (to try
+# Solo's own screens, like its Cloud box).
 # DEMO_APP_ENV="NAME=value OTHER=value" hands extra settings to each demo app:
 # a proxy to cut its connection through in a test, say.
 for setting in ${DEMO_APP_ENV:-}; do KEY_ENV+=(--env "$setting"); done
@@ -226,7 +228,7 @@ launch() {
   (cd "$project_dir" && git init -q && git add -A && git -c user.name=demo -c user.email=demo@example.test commit -qm "Start" ) >/dev/null 2>&1 || true
   cat >"$home/data/config/settings.json" <<JSON
 {
-  "collab_mode": "multi",
+  "collab_mode": "$([ -n "${DEMO_SOLO:-}" ] && echo single || echo multi)",
   "session": { "trust_all_worktrees": true },
   "extend_comment_on_newline": false,
   "agent": { "default_model": { "provider": "${DEMO_MODEL%%/*}", "model": "${DEMO_MODEL#*/}" } }
@@ -243,7 +245,7 @@ JSON
     ${WINDOW_ENV[@]+"${WINDOW_ENV[@]}"} \
     ${I_MACHINE_SSH_ARGS:+--env I_MACHINE_SSH_ARGS="$I_MACHINE_SSH_ARGS"} \
     --stdout "$home/ide.log" --stderr "$home/ide.log" \
-    --args --user-data-dir "$home/data" "$project_dir" "i-ide://i-mode/join/$SESSION.$INVITE"
+    --args --user-data-dir "$home/data" "$project_dir" $([ -n "${DEMO_SOLO:-}" ] || printf '%s' "i-ide://i-mode/join/$SESSION.$INVITE")
   # `open` returns before the app's pid is known; find it by its data dir.
   for _ in $(seq 1 40); do
     pid=$(pgrep -f -- "--user-data-dir $home/data" | head -1 || true)

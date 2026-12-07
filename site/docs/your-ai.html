@@ -88,7 +88,8 @@
   <li>The copy is your project as it is on your computer right now, including work you haven't committed or pushed. No GitHub connection is needed.</li>
   <li>Secrets stay on your computer: <code>.env</code> files, keys and anything you marked private are never copied.</li>
   <li>The machine reaches package sites, such as pip, npm and cargo, and nothing else on the internet.</li>
-  <li>A run stops at $1 of Claude usage. At that cap it hands back what it has done so far.</li>
+  <li>A run stops at a cap you choose: 10 cents, 25 cents or $1 of Claude usage. At that cap it hands back what it has done so far. In a session the choice is under <strong>AI &amp; sharing</strong> in the session menu; in Solo it is in the shield menu above the message box.</li>
+  <li>A file or document you attach to the task goes up with it, as text: a PDF, a Word file, a spreadsheet, or any text file. Pictures stay on your computer.</li>
   <li>A file you changed while the machine worked is merged with the machine's change. Where both changed the same lines, yours is kept and the answer says so.</li>
   <li>When the change is something you'd see, in a browser or in a desktop app's window, the machine opens it, uses it, and sends back a short video and screenshots with its changes.</li>
   <li>In a session with a lead, a teammate's cloud run stays on their computer until the lead accepts it in Team activity. Then it goes to the team.</li>
@@ -96,9 +97,10 @@
   <li>You watch it work: each change the machine makes shows in your chat as it makes it, before anything reaches your computer.</li>
   <li>In a session, your team sees the run and its steps in Team activity.</li>
   <li>To take a run another way, select the rewind icon on one of its changes and say what to do instead. The run's changes up to that one are kept, the later ones are undone, and a new run goes on from there.</li>
-  <li>Stop, or quitting the app, ends the machine and deletes the copy.</li>
+  <li>If the connection drops or the lid closes, the machine keeps working and the app catches up when it is back.</li>
+  <li>Stop ends the machine and deletes the copy. So does quitting the app, unless you chose <strong>Keep going</strong> (same place as the cap). Then the machine finishes the task while I is closed, its copy of your project stays there until you open I again, and the changes come in when you do.</li>
 </ul>
-<p>It runs on Claude's hosted agents, with your own Claude key. A small task takes about half a minute and a few cents.</p>
+<p>It runs on Claude's hosted agents, with your own Claude key and the model your chat is set to. A small task takes about half a minute and a few cents; the answer ends with what the run cost.</p>
 <h2 id="sandbox">Commands your AI runs</h2>
 <p>Select the shield above the message box to choose how your AI runs commands.</p>
 <table><thead><tr><th>Choice</th><th>What happens</th></tr></thead><tbody>
