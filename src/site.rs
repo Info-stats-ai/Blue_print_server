@@ -96,6 +96,21 @@ fn indexable(template: &str, path: &str) -> Response {
     {
         head.push_str(&format!("<meta name=\"google-site-verification\" content=\"{proof}\">\n"));
     }
+    // What a link to the page shows when it is shared in a chat or a post.
+    let between = |open: &str, close: &str| {
+        let start = template.find(open)? + open.len();
+        Some(&template[start..start + template[start..].find(close)?])
+    };
+    if let Some(title) = between("<title>", "</title>") {
+        head.push_str(&format!("<meta property=\"og:title\" content=\"{title}\">\n"));
+    }
+    if let Some(description) = between("<meta name=\"description\" content=\"", "\"") {
+        head.push_str(&format!("<meta property=\"og:description\" content=\"{description}\">\n"));
+    }
+    head.push_str(&format!(
+        "<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:url\" content=\"{PUBLIC_SITE}{path}\">\n\
+         <meta property=\"og:image\" content=\"{PUBLIC_SITE}/logo.png\">\n<meta name=\"twitter:card\" content=\"summary\">\n"
+    ));
     head.push_str("</head>");
     html(&template.replacen("</head>", &head, 1))
 }
@@ -500,6 +515,23 @@ mod tests {
         }
         assert_eq!(page("/docs/claims").status(), StatusCode::OK);
         assert_eq!(page("/nope").status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn the_download_page_offers_what_there_is() {
+        // Nothing on offer yet: the waitlist, as before.
+        let closed = download_page(|_| None);
+        assert!(closed.contains("isn't publicly available yet") && closed.contains("Tester builds"));
+        assert!(!closed.contains("/download/mac") && !closed.contains("Open Anyway") && !closed.contains("{{LEDE}}") && !closed.contains("{{PLATFORMS}}") && !closed.contains("{{FIRST_OPEN}}"));
+        // The Mac installer alone: its button, how to open it the first
+        // time, and the other two said to be coming.
+        let mac = download_page(|platform| (platform == "mac").then(|| "https://example.com/I.dmg".to_string()));
+        assert!(mac.contains("href=\"/download/mac\"") && mac.contains("Open Anyway") && mac.contains("Sign in once"));
+        assert_eq!(mac.matches("Coming soon").count(), 2);
+        assert!(!mac.contains("/download/windows") && !mac.contains("isn't publicly available") && !mac.contains("{{WAITLIST_LABEL}}") && !mac.contains("{{FOOTER}}"));
+        // Windows alone: no Mac steps.
+        let windows = download_page(|platform| (platform == "windows").then(|| "https://example.com/I.zip".to_string()));
+        assert!(windows.contains("href=\"/download/windows\"") && !windows.contains("Open Anyway"));
     }
 
     #[tokio::test]
