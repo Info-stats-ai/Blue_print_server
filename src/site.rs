@@ -210,7 +210,7 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         }
         first_open.push_str(
             "    <h2>Then</h2>\n\
-             \x20   <p>Sign in once with GitHub, Google or your email. After that you can work alone, or start a session and invite your team.</p>\n\
+             \x20   <p>Sign in once with GitHub or Google. After that you can work alone, or start a session and invite your team.</p>\n\
              \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>",
         );
     }

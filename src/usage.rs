@@ -57,7 +57,9 @@ pub async fn ping(
         ("beat", Some("solo")) => i64::from(ping.minutes.unwrap_or(0).min(MOST_MINUTES_A_BEAT)),
         _ => 0,
     };
-    record_ping(&state.pool, &user_id, opened, solo, &short_label(ping.version), &short_label(ping.os)).await?;
+    // "1.26.0+stable.<commit>" is stored as "1.26.0".
+    let version = ping.version.map(|version| version.split('+').next().unwrap_or_default().to_string());
+    record_ping(&state.pool, &user_id, opened, solo, &short_label(version), &short_label(ping.os)).await?;
     Ok(Json(OkResponse { ok: true }))
 }
 

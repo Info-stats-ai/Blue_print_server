@@ -191,6 +191,19 @@ footer { border-top: 1px solid var(--line); padding-block: 24px 40px; font-size:
   section { padding-block: 48px; }
 }
 
+/* Phones: the menu gets its own row that scrolls sideways, and nothing is
+   ever wider than the screen. */
+@media (max-width: 640px) {
+  .top { flex-wrap: wrap; gap: 10px 16px; padding-block: 16px; }
+  .top nav { order: 3; flex: 0 0 100%; flex-wrap: nowrap; gap: 22px; overflow-x: auto; scrollbar-width: none; }
+  .top nav::-webkit-scrollbar { display: none; }
+  .top nav a { white-space: nowrap; padding-block: 6px; }
+  .top-actions { margin-left: auto; white-space: nowrap; }
+  h1 { font-size: clamp(2rem, 9vw, 2.5rem); }
+  .lede { font-size: 1.0625rem; }
+  .platform .button { padding: 12px 18px; }
+}
+
 /* Home: a framed black page, a floating bar, and big two-tone headings. */
 .dim { color: var(--muted); }
 .pill { display: inline-flex; align-items: center; gap: 8px; padding: 12px 18px; border: 1px solid #ffffff40; border-radius: 999px; font: 500 .875rem/1 var(--body); color: var(--fg); text-decoration: none; transition: background .15s; white-space: nowrap; }
@@ -300,6 +313,7 @@ footer { border-top: 1px solid var(--line); padding-block: 24px 40px; font-size:
   .wide { display: none; }
 }
 @media (max-width: 520px) {
+  .h-hero-copy { padding-inline: 30px; }
   .tl-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .metrics { grid-template-columns: minmax(0, 1fr); }
   .metric, .metric:nth-child(3) { border-left: 0; }
