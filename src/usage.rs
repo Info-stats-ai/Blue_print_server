@@ -195,6 +195,10 @@ const MOST_FEEDBACK_CHARS: usize = 4_000;
 /// their sign-in, not by what the form says.
 pub async fn feedback(State(state): State<AppState>, headers: HeaderMap, Json(sent): Json<Feedback>) -> Result<Json<OkResponse>, AppError> {
     let text: String = sent.text.trim().chars().take(MOST_FEEDBACK_CHARS).collect();
+    // A rating is one of two answers, nothing else.
+    if sent.kind.as_deref() == Some("rating") && !matches!(text.as_str(), "good" | "could be better") {
+        return Err(AppError::BadRequest("That isn't one of the two answers.".into()));
+    }
     if text.chars().count() < 3 {
         return Err(AppError::BadRequest("Write a few words first.".into()));
     }
@@ -206,6 +210,8 @@ pub async fn feedback(State(state): State<AppState>, headers: HeaderMap, Json(se
     let kind = match sent.kind.as_deref() {
         Some("problem") => "problem",
         Some("idea") => "idea",
+        // The app's own short question, "How is I working for you?".
+        Some("rating") => "rating",
         _ => "other",
     };
     let user_id = header_text(&headers, header::AUTHORIZATION)
@@ -478,7 +484,7 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "SELECT strftime('%Y-%m-%d %H:%M', feedback.created_at), \
            CASE WHEN feedback.email != '' THEN feedback.email ELSE COALESCE((SELECT email FROM users WHERE id = feedback.user_id), '') END, \
            feedback.kind, feedback.text, feedback.app_version, feedback.os \
-         FROM feedback ORDER BY feedback.id DESC LIMIT 100",
+         FROM feedback WHERE feedback.kind != 'rating' ORDER BY feedback.id DESC LIMIT 100",
     )
     .fetch_all(pool)
     .await?;
@@ -503,6 +509,10 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "pages_last_30_days": named(pages, "page", "views"),
         "people": people,
         "feedback": said,
+        "how_is_it_going_last_30_days": {
+            "good": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM feedback WHERE kind = 'rating' AND text = 'good' AND date(created_at) >= date('now', '-29 days')").await?),
+            "could_be_better": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM feedback WHERE kind = 'rating' AND text = 'could be better' AND date(created_at) >= date('now', '-29 days')").await?),
+        },
     }))
 }
 

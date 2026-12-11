@@ -63,6 +63,7 @@ function show(n) {
     n.by_day.map(function (d) { return [d.day, d.new_accounts, d.active_people, d.people_in_sessions, d.hours_in_sessions, d.downloads, d.website_visitors]; })));
   section(out, "People (newest first)", table(["Email", "Signs in with", "Joined", "Last seen", "Days used, last 30", "Hours in sessions", "Hours alone", "Version"],
     n.people.map(function (p) { return [p.email, p.signs_in_with, p.joined, p.last_seen, p.days_used_last_30, p.hours_in_sessions_last_30, p.hours_solo_last_30, p.version]; })));
+  section(out, "How is I working for you? (the app asks; last 30 days)", table(["Answer", "People"], [["Good", n.how_is_it_going_last_30_days.good], ["Could be better", n.how_is_it_going_last_30_days.could_be_better]]));
   section(out, "What people told us (newest first)", table(["When", "From", "About", "What they said", "Version"],
     n.feedback.map(function (f) { return [f.when, f.from, f.kind, f.text, f.version]; })));
   section(out, "Where the server carried connections", table(["Server region", "Connections"], list(n.connections_by_server_region, "region", "connections")));
