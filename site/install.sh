@@ -3,13 +3,26 @@
 #
 #   curl -fsSL https://i-ide.dev/install.sh | sh
 #
+# With a session's code, it also takes you into that session:
+#
+#   curl -fsSL https://i-ide.dev/install.sh | sh -s -- K7QF3M
+#
 # On a Mac it puts I in Applications and opens it; on Linux it runs I's own
 # installer for your user. Nothing needs an administrator password.
 set -eu
 
 site="${I_SITE:-https://i-ide.dev}"
+code="${1:-}"
 os="$(uname -s)"
 chip="$(uname -m)"
+
+# A code is letters, digits, dots and dashes; anything else is ignored.
+case "$code" in
+  *[!A-Za-z0-9.-]*) code="" ;;
+esac
+invite=""
+[ -n "$code" ] && invite="i-ide://i-mode/join/$code"
+
 work="$(mktemp -d)"
 
 case "$os" in
@@ -19,12 +32,8 @@ Darwin)
     exit 1
   fi
   trap 'hdiutil detach "$work/disk" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
-  echo "Downloading I..."
-  curl -fL --progress-bar "$site/download/mac" -o "$work/I.dmg"
-  mkdir "$work/disk"
-  hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null
-  where="/Applications"
-  if [ ! -w "$where" ]; then
+  where="${I_INSTALL_DIR:-/Applications}"
+  if [ ! -d "$where" ] || [ ! -w "$where" ]; then
     where="$HOME/Applications"
     mkdir -p "$where"
   fi
@@ -32,13 +41,24 @@ Darwin)
     echo "I is open. Quit it (Cmd+Q), then run this again."
     exit 1
   fi
+  echo "Downloading I..."
+  curl -fL --progress-bar "$site/download/mac" -o "$work/I.dmg"
+  mkdir "$work/disk"
+  hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null
   rm -rf "$where/I.app"
   ditto "$work/disk/I.app" "$where/I.app"
   # A copy made this way opens without macOS asking; this clears the mark
   # in case an earlier download left one.
   xattr -dr com.apple.quarantine "$where/I.app" 2>/dev/null || true
-  echo "I is in $where. Opening it: sign in once and you're set."
-  open "$where/I.app"
+  if [ -n "${I_NO_OPEN:-}" ]; then
+    echo "I is in $where."
+  elif [ -n "$invite" ]; then
+    echo "I is in $where. Opening it: sign in once and you're in the session."
+    open -a "$where/I.app" "$invite"
+  else
+    echo "I is in $where. Opening it: sign in once and you're set."
+    open "$where/I.app"
+  fi
   ;;
 Linux)
   if [ "$chip" != "x86_64" ]; then
@@ -54,8 +74,19 @@ Linux)
     echo "The download didn't hold what was expected. Tell us at $site/feedback"
     exit 1
   fi
-  (cd "$(dirname "$installer")" && sh ./install.sh)
-  echo "I is installed. Open it from your apps menu, or run: i-ide"
+  bash "$installer"
+  app="${XDG_DATA_HOME:-$HOME/.local/share}/i-ide/i-ide"
+  if [ -z "${I_NO_OPEN:-}" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x "$app" ]; then
+    if [ -n "$invite" ]; then
+      echo "Opening I: sign in once and you're in the session."
+      nohup "$app" "$invite" >/dev/null 2>&1 &
+    else
+      echo "Opening I: sign in once and you're set."
+      nohup "$app" >/dev/null 2>&1 &
+    fi
+  elif [ -n "$code" ]; then
+    echo "To join the session: open I, choose Join, and type $code"
+  fi
   ;;
 *)
   echo "This command is for macOS and Linux. On Windows, see $site/download"

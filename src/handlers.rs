@@ -363,20 +363,7 @@ pub async fn short_join_page(Path(code): Path<String>) -> axum::response::Respon
     let Some(code) = normalize_join_code(&code) else {
         return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
     };
-    let link = format!("i-ide://i-mode/join/{code}");
-    axum::response::Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
-         <title>Join in I</title>\
-         <style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;line-height:1.5;background:#0b0c0f;color:#e8e8ea}}\
-         a.button{{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;background:#e8e8ea;color:#0b0c0f;text-decoration:none}}\
-         code{{background:#1b1d22;padding:.15rem .4rem;border-radius:4px;letter-spacing:.08em}}p.small{{color:#9a9ca3}}</style>\
-         <script>window.addEventListener('load',function(){{location.href='{link}'}})</script></head><body>\
-         <h1>Join the session</h1>\
-         <p><a class=\"button\" href=\"{link}\">Open in I</a></p>\
-         <p class=\"small\">Nothing happened? Open I, choose Join, and type <code>{code}</code></p>\
-         </body></html>"
-    ))
-    .into_response()
+    crate::site::join_page(&code, crate::usage::installer)
 }
 
 /// The session's short join code, made the first time it's asked for.

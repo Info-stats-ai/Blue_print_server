@@ -191,6 +191,14 @@ footer { border-top: 1px solid var(--line); padding-block: 24px 40px; font-size:
   section { padding-block: 48px; }
 }
 
+/* A command to paste, with a button that copies it; and what to do after a download. */
+.command { display: flex; gap: 12px; align-items: center; justify-content: space-between; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-block: 8px 16px; }
+.command code { flex: 1; min-width: 0; font: 500 .875rem/1.5 var(--mono); overflow-x: auto; white-space: nowrap; background: none; border: 0; padding: 4px 0; scrollbar-width: thin; }
+.after { min-width: 0; }
+.after ol { padding-left: 1.2em; }
+.command .copy { flex: none; font: 500 .8rem/1 var(--body); color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+.after { border: 1px solid var(--line); border-radius: 12px; padding: 4px 20px 12px; margin-block: 24px; }
+
 /* Phones: the menu gets its own row that scrolls sideways, and nothing is
    ever wider than the screen. */
 @media (max-width: 640px) {

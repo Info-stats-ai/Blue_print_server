@@ -23,6 +23,7 @@ const HOME: &str = include_str!("../site/index.html");
 const DOWNLOAD: &str = include_str!("../site/download.html");
 const NUMBERS: &str = include_str!("../site/numbers.html");
 const FEEDBACK: &str = include_str!("../site/feedback.html");
+const JOIN: &str = include_str!("../site/join.html");
 /// The one-line installs: fetched by `curl … | sh` and `irm … | iex`.
 const INSTALL_SH: &str = include_str!("../site/install.sh");
 const INSTALL_PS1: &str = include_str!("../site/install.ps1");
@@ -144,8 +145,7 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
             format!("      <div class=\"platform\"><span><b>{name}</b> <span class=\"muted\">{kind}</span></span>{action}</div>\n")
         })
         .collect();
-    // A command in a box, with a button that copies it.
-    let command = |text: &str| format!("<div class=\"command\"><code>{text}</code><button type=\"button\" class=\"copy\" data-copy=\"{text}\">Copy</button></div>");
+    let command = command_box;
     let unix = "curl -fsSL https://i-ide.dev/install.sh | sh";
     let windows = "irm https://i-ide.dev/install.ps1 | iex";
     let mut first_open = String::new();
@@ -234,6 +234,44 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         .replace("{{FIRST_OPEN}}", first_open)
         .replace("{{WAITLIST_LABEL}}", label)
         .replace("{{FOOTER}}", footer)
+}
+
+/// A command in a box, with a button that copies it. `text` is HTML-escaped
+/// by the caller where it needs to be.
+fn command_box(text: &str) -> String {
+    format!("<div class=\"command\"><code>{text}</code><button type=\"button\" class=\"copy\" data-copy=\"{text}\">Copy</button></div>")
+}
+
+/// The page behind a session's short link. With I installed it opens the
+/// session. Without it, one pasted line installs I and goes into the
+/// session, so an invite is never a dead end for someone new.
+pub fn join_page(code: &str, installer: impl Fn(&str) -> Option<String>) -> Response {
+    let offered = ["mac", "windows", "linux"].map(|platform| installer(platform).is_some());
+    let mut new = String::new();
+    if offered.iter().any(|offered| *offered) {
+        new.push_str("    <h2>New to I? One line gets you in</h2>\n");
+        if offered[0] || offered[2] {
+            let who = match (offered[0], offered[2]) {
+                (true, true) => "Mac or Linux",
+                (true, false) => "Mac",
+                _ => "Linux",
+            };
+            new.push_str(&format!(
+                "    <div id=\"line-unix\"><p><b>{who}</b>: open <b>Terminal</b>, paste this and press Return. It installs I, opens it, and takes you into the session once you sign in.</p>\n    {}</div>\n",
+                command_box(&format!("curl -fsSL https://i-ide.dev/install.sh | sh -s -- {code}"))
+            ));
+        }
+        if offered[1] {
+            new.push_str(&format!(
+                "    <div id=\"line-windows\"><p><b>Windows</b>: open <b>PowerShell</b>, paste this and press Enter. It installs I, opens it, and takes you into the session once you sign in.</p>\n    {}</div>\n",
+                command_box(&format!("$env:I_JOIN='{code}'; irm https://i-ide.dev/install.ps1 | iex"))
+            ));
+        }
+        new.push_str("    <p class=\"muted\">It's free. Or <a href=\"/download\">download I</a> yourself, then open this page again.</p>\n");
+    } else {
+        new.push_str("    <p class=\"muted\">New to I? <a href=\"/download\">Get it here</a>, then open this page again.</p>\n");
+    }
+    html(&JOIN.replace("{{LINK}}", &format!("i-ide://i-mode/join/{code}")).replace("{{CODE}}", code).replace("{{NEW}}", new.trim_end()))
 }
 
 fn html(template: &str) -> Response {
@@ -590,6 +628,22 @@ mod tests {
         }
         assert_eq!(page("/docs/claims").status(), StatusCode::OK);
         assert_eq!(page("/nope").status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_invite_page_gets_a_newcomer_in() {
+        // One line installs I and goes into the session, for the systems on offer.
+        let page = body(join_page("K7QF3M", |platform| (platform != "windows").then(|| "https://example.com/i".to_string()))).await;
+        assert!(page.contains("href=\"i-ide://i-mode/join/K7QF3M\""));
+        assert!(page.contains("curl -fsSL https://i-ide.dev/install.sh | sh -s -- K7QF3M") && !page.contains("install.ps1"));
+        assert!(!page.contains("{{CODE}}") && !page.contains("{{NEW}}") && !page.contains("{{LINK}}"));
+        let page = body(join_page("K7QF3M", |platform| (platform == "windows").then(|| "https://example.com/i".to_string()))).await;
+        assert!(page.contains("$env:I_JOIN='K7QF3M'; irm https://i-ide.dev/install.ps1 | iex") && !page.contains("install.sh"));
+        // Nothing on offer yet: the way to the download page.
+        let page = body(join_page("K7QF3M", |_| None)).await;
+        assert!(page.contains("Get it here") && !page.contains("install.sh"));
+        // The install scripts take the code.
+        assert!(INSTALL_SH.contains("i-ide://i-mode/join/$code") && INSTALL_PS1.contains("i-ide://i-mode/join/$code"));
     }
 
     #[test]
