@@ -71,6 +71,8 @@ const DOC_PAGES: &[(&str, &str)] = &[
 
 /// The app icon, also the browser-tab icon.
 const LOGO: &[u8] = include_bytes!("../site/logo.png");
+/// What a link to the site shows in a post or a chat: the headline, large.
+const SHARE: &[u8] = include_bytes!("../site/share.png");
 
 const DOC_OVERVIEW: &str = include_str!("../site/docs/overview.html");
 
@@ -123,7 +125,9 @@ fn indexable(template: &str, path: &str) -> Response {
     }
     head.push_str(&format!(
         "<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:url\" content=\"{PUBLIC_SITE}{path}\">\n\
-         <meta property=\"og:image\" content=\"{PUBLIC_SITE}/logo.png\">\n<meta name=\"twitter:card\" content=\"summary\">\n"
+         <meta property=\"og:image\" content=\"{PUBLIC_SITE}/share.png\">\n<meta property=\"og:image:width\" content=\"1200\">\n\
+         <meta property=\"og:image:height\" content=\"630\">\n<meta property=\"og:site_name\" content=\"I\">\n\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">\n<meta name=\"twitter:image\" content=\"{PUBLIC_SITE}/share.png\">\n"
     ));
     head.push_str("</head>");
     html(&template.replacen("</head>", &head, 1))
@@ -340,6 +344,11 @@ pub fn page(path: &str) -> Response {
         "/logo.png" | "/favicon.ico" => (
             [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")],
             LOGO,
+        )
+            .into_response(),
+        "/share.png" => (
+            [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")],
+            SHARE,
         )
             .into_response(),
         "/robots.txt" => plain(format!("User-agent: *\nAllow: /\nSitemap: {PUBLIC_SITE}/sitemap.xml\n"), "text/plain"),
@@ -764,6 +773,16 @@ mod tests {
         let sitemap = body(page("/sitemap.xml")).await;
         assert!(sitemap.contains("<loc>https://i-ide.dev/docs/tutorial</loc>"));
         assert!(body(page("/robots.txt")).await.contains("Sitemap: https://i-ide.dev/sitemap.xml"));
+    }
+
+    #[tokio::test]
+    async fn a_shared_link_shows_the_large_picture() {
+        let home = body(page("/")).await;
+        assert!(home.contains("<meta property=\"og:image\" content=\"https://i-ide.dev/share.png\">"));
+        assert!(home.contains("<meta name=\"twitter:card\" content=\"summary_large_image\">"));
+        let picture = page("/share.png");
+        assert!(picture.status().is_success());
+        assert_eq!(picture.headers()[header::CONTENT_TYPE], "image/png");
     }
 
     #[tokio::test]
