@@ -188,10 +188,14 @@ pub fn spawn_installer_watch(client: reqwest::Client) {
 }
 
 /// `GET /download/{platform}`: counts it, then sends the browser to the file.
-pub async fn download(State(state): State<AppState>, Path(platform): Path<String>) -> Response {
+pub async fn download(State(state): State<AppState>, method: axum::http::Method, Path(platform): Path<String>) -> Response {
     let Some(link) = installer(&platform) else {
         return Redirect::temporary("/download").into_response();
     };
+    // A look at where the link goes (a link preview, a checker) isn't a download.
+    if method != axum::http::Method::GET {
+        return Redirect::temporary(&link).into_response();
+    }
     if let Err(error) = sqlx::query(
         "INSERT INTO download_days (day, platform, count) VALUES (date('now'), ?, 1) \
          ON CONFLICT(day, platform) DO UPDATE SET count = count + 1",

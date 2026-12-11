@@ -44,7 +44,10 @@ Darwin)
   echo "Downloading I..."
   curl -fL --progress-bar "$site/download/mac" -o "$work/I.dmg"
   mkdir "$work/disk"
-  hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null
+  if ! hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null 2>&1; then
+    echo "The download couldn't be opened. Try again, or tell us at $site/feedback"
+    exit 1
+  fi
   rm -rf "$where/I.app"
   ditto "$work/disk/I.app" "$where/I.app"
   # A copy made this way opens without macOS asking; this clears the mark
