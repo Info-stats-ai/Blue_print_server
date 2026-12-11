@@ -1093,6 +1093,22 @@ impl Hub {
         }
     }
 
+    /// Just these files of one lane. Someone catching up asks for a few
+    /// hundred files at a time: copying the whole session for each request
+    /// (hundreds of megabytes in a big one, dozens of times over) left the
+    /// server with no memory and the newcomer waiting.
+    pub async fn some_files_in(&self, session_id: &str, lane: &Lane, paths: &[&str]) -> HashMap<String, String> {
+        let map = self.inner.read().await;
+        let files = map.get(session_id).and_then(|channel| match lane {
+            Lane::Main => Some(&channel.files),
+            Lane::Branch(branch) => channel.branch_files.get(branch),
+        });
+        let Some(files) = files else {
+            return HashMap::new();
+        };
+        paths.iter().filter_map(|path| files.get_key_value(*path).map(|(path, content)| (path.clone(), content.clone()))).collect()
+    }
+
     /// Sends a saved file to the connections in `lane` (as a patch to those
     /// that apply patches) and `elsewhere` to everyone on another branch:
     /// the change as context, which they never write into their files.
@@ -4099,12 +4115,14 @@ async fn handle_client_message(
         }
         ClientMessage::CatchUpFetch { files } => {
             let lane = state.hub.lane(session_id, connection_id).await;
-            let current = state.hub.files_in(session_id, &lane).await;
+            let files: Vec<_> = files.into_iter().take(MAX_FETCH_FILES).collect();
+            let wanted: Vec<&str> = files.iter().map(|want| want.path.as_str()).collect();
+            let current = state.hub.some_files_in(session_id, &lane, &wanted).await;
             let mut sent = Vec::new();
             // Asked for, and not among the team's files: the app says so,
             // rather than waiting for a file that isn't coming.
             let mut missing = Vec::new();
-            for want in files.into_iter().take(MAX_FETCH_FILES) {
+            for want in files {
                 let Some(content) = current.get(&want.path) else {
                     missing.push(want.path);
                     continue;
@@ -5155,6 +5173,25 @@ async fn trigger_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_files_asked_for_are_copied_out() {
+        let hub = Hub::new();
+        hub.add_peer("s1", "alice").await;
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            hub.save_file_in("s1", &Lane::Main, name.to_string(), format!("// {name}")).await;
+        }
+        hub.save_file_in("s1", &Lane::Branch("feature".into()), "a.rs".to_string(), "// on the branch".to_string()).await;
+        let got = hub.some_files_in("s1", &Lane::Main, &["a.rs", "c.rs", "missing.rs"]).await;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["a.rs"], "// a.rs");
+        assert_eq!(got["c.rs"], "// c.rs");
+        // Each lane answers from its own files.
+        let branch = hub.some_files_in("s1", &Lane::Branch("feature".into()), &["a.rs", "b.rs"]).await;
+        assert_eq!(branch.len(), 1);
+        assert_eq!(branch["a.rs"], "// on the branch");
+        assert!(hub.some_files_in("nowhere", &Lane::Main, &["a.rs"]).await.is_empty());
+    }
 
     #[tokio::test]
     async fn a_session_holds_only_so_many_shared_files() {
