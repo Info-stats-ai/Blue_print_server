@@ -84,6 +84,11 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
     script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; \
     base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// What Google Search Console was given for i-ide.dev (added 2026-12-11
+/// under the owner's account). It is public by nature: every visitor's
+/// browser receives it.
+const GOOGLE_SITE_PROOF: &str = "jnNmy0U6YgYTT9eGqshrYXLgLOWH_VFRySR8BEH2Um8";
+
 /// Where search engines should send people, whichever address a page was
 /// reached on.
 const PUBLIC_SITE: &str = "https://i-ide.dev";
@@ -92,9 +97,11 @@ fn indexable(template: &str, path: &str) -> Response {
     let mut head = format!("<link rel=\"canonical\" href=\"{PUBLIC_SITE}{path}\">\n");
     // Google Search Console asks for this on the front page, to show the
     // site is the owner's.
-    if path == "/"
-        && let Some(proof) = std::env::var("GOOGLE_SITE_VERIFICATION").ok().filter(|proof| !proof.is_empty() && proof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-    {
+    if path == "/" {
+        let proof = std::env::var("GOOGLE_SITE_VERIFICATION")
+            .ok()
+            .filter(|proof| !proof.is_empty() && proof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+            .unwrap_or_else(|| GOOGLE_SITE_PROOF.to_string());
         head.push_str(&format!("<meta name=\"google-site-verification\" content=\"{proof}\">\n"));
     }
     // What a link to the page shows when it is shared in a chat or a post.
