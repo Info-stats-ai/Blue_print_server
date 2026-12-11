@@ -1,32 +1,30 @@
 <article data-page="/docs/installation" data-group="Get started" data-title="Installation">
 <h1>Installation</h1>
-<p class="lede">I-IDE is in private development. Early testers get the app from us directly; everyone else can join the waitlist.</p>
-<h2>Get access</h2>
+<p class="lede">Download I from the <a href="/download">download page</a>, open it, and sign in once.</p>
+<h2>Download</h2>
 <ol>
-  <li>Go to the <a href="/download">download page</a>.</li>
-  <li>Enter your work email and select <strong>Join the waitlist</strong>.</li>
-  <li>We'll email you when a build is ready for your team.</li>
+  <li>Go to the <a href="/download">download page</a> and choose your system.</li>
+  <li>If your system isn't offered yet, leave your email there and we'll write when it is.</li>
 </ol>
-<h2>Install a tester build</h2>
-<p>If we invited you to test, we sent you a file for your computer. Everyone in a session needs the same version, so install the newest one we send.</p>
+<h2>Install</h2>
+<p>Everyone in a session needs the same version, so install the newest one.</p>
 <h3>macOS</h3>
 <p>The file is named like <code>I-1.26.0-arm64.dmg</code>. It runs on Macs with Apple silicon (M1 or later), not on older Intel Macs.</p>
 <ol>
   <li>Open the <code>.dmg</code> file and drag <strong>I</strong> into <strong>Applications</strong>.</li>
-  <li>Open <strong>I</strong> from Applications. macOS says it can't check the app for malicious software, because tester builds aren't notarized by Apple yet. Select <strong>Done</strong>.</li>
+  <li>Open <strong>I</strong> from Applications. macOS says it can't check the app for malicious software, because I isn't registered with Apple yet. Select <strong>Done</strong>.</li>
   <li>Open <strong>System Settings &gt; Privacy &amp; Security</strong>, scroll down, and select <strong>Open Anyway</strong> next to the message about I. Confirm with your Mac password.</li>
-  <li>Sign in with GitHub or Google when I-IDE asks.</li>
+  <li>Sign in with GitHub, Google or your email when I asks.</li>
 </ol>
-<p>You only do this once. To update, replace the app in Applications with the new one we send you.</p>
+<p>You only do this once. To update, download the new one and replace the app in Applications.</p>
 <p>If there's no <strong>Open Anyway</strong> button, open Terminal, run <code>xattr -dr com.apple.quarantine /Applications/I.app</code>, then open I again.</p>
 <h3>Windows</h3>
 <p>The file is named like <code>I-1.26.0-windows-x64-setup.exe</code>. It runs on 64-bit Windows 10 and 11.</p>
 <ol>
-  <li>Open the setup file. Windows may say it protected your PC, because tester builds aren't signed yet. Select <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
+  <li>Open the setup file. Windows may say it protected your PC, because I isn't signed for Windows yet. Select <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
   <li>Follow the installer. It installs for your user and doesn't need admin rights.</li>
   <li>Open <strong>I</strong> from the Start menu and sign in with GitHub or Google.</li>
 </ol>
-<p>We can also send a <code>.zip</code> instead: unzip it anywhere and open <code>I.exe</code>.</p>
 <h3>Linux</h3>
 <p>The file is named like <code>I-1.26.0-linux-x86_64.tar.gz</code>. It runs on 64-bit Intel and AMD computers with Ubuntu 22.04 or newer, or a similar distribution.</p>
 <ol>
@@ -36,14 +34,14 @@
 </ol>
 <h2>Supported systems</h2>
 <table><thead><tr><th>System</th><th>Status</th></tr></thead><tbody>
-  <tr><td>macOS, Apple silicon</td><td>Tester builds</td></tr>
-  <tr><td>Linux, x86_64</td><td>Tester builds</td></tr>
-  <tr><td>Windows, x64</td><td>Tester builds</td></tr>
+  <tr><td>macOS, Apple silicon</td><td>Available</td></tr>
+  <tr><td>Linux, x86_64</td><td>Available</td></tr>
+  <tr><td>Windows, x64</td><td>Available</td></tr>
 </tbody></table>
 <p>The shortcuts in these docs are for macOS. On Windows and Linux, use Ctrl where they say Cmd.</p>
 <h2>What you need to work with a team</h2>
 <ul>
   <li>Everyone needs a current version of I-IDE. Older versions can't join newly created sessions.</li>
-  <li>Everyone needs a GitHub or Google account to sign in.</li>
+  <li>Everyone signs in once, with GitHub, Google or their email.</li>
 </ul>
 </article>
