@@ -146,16 +146,45 @@ pub async fn end_stays_left_open(pool: &SqlitePool) {
     }
 }
 
-/// Where each platform's installer is fetched from, if it is offered: set
-/// per platform, so the files can sit on any host.
+/// Where the installers are published: the newest release's files, under
+/// names that stay the same from one release to the next.
+const RELEASES: &str = "https://github.com/Info-stats-ai/i-ide-releases/releases/latest/download";
+const INSTALLERS: [(&str, &str, &str); 3] = [
+    ("mac", "DOWNLOAD_MAC", "I-mac-arm64.dmg"),
+    ("windows", "DOWNLOAD_WINDOWS", "I-windows-x64-setup.exe"),
+    ("linux", "DOWNLOAD_LINUX", "I-linux-x86_64.tar.gz"),
+];
+
+/// Which of them the newest release holds, as last looked.
+static PUBLISHED: [std::sync::atomic::AtomicBool; 3] =
+    [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
+
+/// Where each platform's installer is fetched from, if it is offered: the
+/// newest published release, or a link set for that platform (`DOWNLOAD_MAC`
+/// and so on), so the files can sit on any host.
 pub fn installer(platform: &str) -> Option<String> {
-    let name = match platform {
-        "mac" => "DOWNLOAD_MAC",
-        "windows" => "DOWNLOAD_WINDOWS",
-        "linux" => "DOWNLOAD_LINUX",
-        _ => return None,
-    };
-    std::env::var(name).ok().map(|link| link.trim().to_string()).filter(|link| link.starts_with("https://"))
+    let at = INSTALLERS.iter().position(|(name, _, _)| *name == platform)?;
+    let (_, setting, file) = INSTALLERS[at];
+    let set = std::env::var(setting).ok().map(|link| link.trim().to_string()).filter(|link| link.starts_with("https://"));
+    set.or_else(|| PUBLISHED[at].load(std::sync::atomic::Ordering::Relaxed).then(|| format!("{RELEASES}/{file}")))
+}
+
+/// Keeps `PUBLISHED` true to the newest release: a platform's download
+/// appears on the site within minutes of its file being published, and
+/// goes away if it is taken down. A look that fails changes nothing.
+pub fn spawn_installer_watch(client: reqwest::Client) {
+    tokio::spawn(async move {
+        loop {
+            for (at, (_, _, file)) in INSTALLERS.iter().enumerate() {
+                match client.head(format!("{RELEASES}/{file}")).send().await {
+                    Ok(answer) if answer.status().is_success() => PUBLISHED[at].store(true, std::sync::atomic::Ordering::Relaxed),
+                    Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => PUBLISHED[at].store(false, std::sync::atomic::Ordering::Relaxed),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
+        }
+    });
 }
 
 /// `GET /download/{platform}`: counts it, then sends the browser to the file.

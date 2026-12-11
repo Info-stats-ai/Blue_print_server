@@ -108,6 +108,8 @@ async fn main() {
         .expect("failed to build shared http client");
     // The owner hears about downloads, new accounts and feedback.
     usage::spawn_owner_notes(pool.clone(), http_client.clone());
+    // Each platform's download is offered once its installer is published.
+    usage::spawn_installer_watch(http_client.clone());
 
     let state = AppState {
         pool,
