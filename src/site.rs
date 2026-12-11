@@ -215,6 +215,9 @@ pub fn page(path: &str) -> Response {
             .into_response(),
         "/robots.txt" => plain(format!("User-agent: *\nAllow: /\nSitemap: {PUBLIC_SITE}/sitemap.xml\n"), "text/plain"),
         "/sitemap.xml" => plain(sitemap(), "application/xml"),
+        // Google Search Console's other way of checking the site is the
+        // owner's: a file it names, holding its own name.
+        "/google8037f3b020bed852.html" => plain("google-site-verification: google8037f3b020bed852.html".to_string(), "text/html"),
         "/docs" => doc_page(DOC_OVERVIEW),
         "/docs/search.json" => doc_search_index(),
         path if path.strip_prefix("/docs/").is_some_and(|slug| doc_article(slug).is_some()) => {
