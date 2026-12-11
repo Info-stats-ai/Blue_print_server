@@ -199,6 +199,8 @@ async fn main() {
         .route("/auth/{provider}/callback", get(oauth::callback))
         .route("/auth/exchange", post(oauth::exchange))
         .route("/waitlist", post(site::join_waitlist))
+        // What people tell us; limited like sign-in, since anyone can post.
+        .route("/feedback/send", post(usage::feedback))
         .layer(GovernorLayer::new(auth_governor_conf));
 
     let public_routes = Router::new()

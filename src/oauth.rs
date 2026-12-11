@@ -428,6 +428,7 @@ async fn complete_login(
         .ok_or_else(|| anyhow::anyhow!("missing authorization code"))?;
     let email = fetch_verified_email(&state.http_client, provider, &code).await?;
     let user_id = find_or_create_user(state, &email).await?;
+    crate::usage::signed_in_with(&state.pool, &user_id, if provider == Provider::Github { "github" } else { "google" }).await;
     let token =
         create_jwt(&user_id, &state.jwt_secret).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     Ok((user_id, token))

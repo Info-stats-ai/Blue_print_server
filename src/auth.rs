@@ -112,6 +112,7 @@ pub async fn register(
     .bind(now)
     .execute(&state.pool)
     .await?;
+    crate::usage::signed_in_with(&state.pool, &id, "email").await;
 
     let token = create_jwt(&id, &state.jwt_secret)?;
     Ok(Json(AuthResponse { token, user_id: id }))

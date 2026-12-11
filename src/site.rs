@@ -22,6 +22,7 @@ const SIM: &str = include_str!("../site/claim-sim.js");
 const HOME: &str = include_str!("../site/index.html");
 const DOWNLOAD: &str = include_str!("../site/download.html");
 const NUMBERS: &str = include_str!("../site/numbers.html");
+const FEEDBACK: &str = include_str!("../site/feedback.html");
 const DOCS: &str = include_str!("../site/docs.html");
 const SIGNIN: &str = include_str!("../site/signin.html");
 const PHONE: &str = include_str!("../site/phone.html");
@@ -151,7 +152,7 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         (
             "Free to download. Sign in once when it opens, then work alone or with your team and everyone's AI in one live session.",
             "Not your platform yet, or want news? Leave your email",
-            "I is new: tell us what breaks.",
+            "I is new. <a href=\"/feedback\">Tell us what breaks</a>.",
         )
     } else {
         (
@@ -196,6 +197,8 @@ pub fn page(path: &str) -> Response {
         "/download" => indexable(&download_page(crate::usage::installer), "/download"),
         // The owner's numbers: the page is plain, the numbers need the key.
         "/numbers" => html(NUMBERS),
+        // Where the app's Help menu sends someone with a problem or an idea.
+        "/feedback" => indexable(FEEDBACK, "/feedback"),
         // A session on a phone: reached by a link from the app.
         "/phone" => html(PHONE),
         "/logo.png" | "/favicon.ico" => (

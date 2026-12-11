@@ -78,7 +78,23 @@ async fn record_ping(pool: &SqlitePool, user_id: &str, opened: i64, solo: i64, v
     .bind(os)
     .execute(pool)
     .await?;
+    seen(pool, user_id).await;
     Ok(())
+}
+
+/// The account was just here.
+async fn seen(pool: &SqlitePool, user_id: &str) {
+    if let Err(error) = sqlx::query("UPDATE users SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?").bind(user_id).execute(pool).await {
+        eprintln!("usage: couldn't note when an account was last here: {error}");
+    }
+}
+
+/// How an account signs in (github, google or email), noted the first time
+/// it is known.
+pub async fn signed_in_with(pool: &SqlitePool, user_id: &str, how: &str) {
+    if let Err(error) = sqlx::query("UPDATE users SET signed_in_with = ? WHERE id = ? AND signed_in_with = ''").bind(how).bind(user_id).execute(pool).await {
+        eprintln!("usage: couldn't note how an account signs in: {error}");
+    }
 }
 
 /// Where this server runs, as its host names it.
@@ -89,6 +105,7 @@ fn region() -> String {
 /// Someone's app connected to a session: the stay starts. Returns what
 /// `left` needs to end it.
 pub async fn arrived(pool: &SqlitePool, session_id: &str, user_id: &str) -> Option<i64> {
+    seen(pool, user_id).await;
     sqlx::query(
         "INSERT INTO session_stays (session_id, user_id, joined_at, region) \
          VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)",
@@ -157,11 +174,65 @@ pub async fn download(State(state): State<AppState>, Path(platform): Path<String
     Redirect::temporary(&link).into_response()
 }
 
+/// What someone tells us on the feedback page.
+#[derive(Debug, Deserialize)]
+pub struct Feedback {
+    pub text: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub os: Option<String>,
+}
+
+/// The longest feedback kept.
+const MOST_FEEDBACK_CHARS: usize = 4_000;
+
+/// `POST /feedback/send`: anyone may send it; someone signed in is known by
+/// their sign-in, not by what the form says.
+pub async fn feedback(State(state): State<AppState>, headers: HeaderMap, Json(sent): Json<Feedback>) -> Result<Json<OkResponse>, AppError> {
+    let text: String = sent.text.trim().chars().take(MOST_FEEDBACK_CHARS).collect();
+    if text.chars().count() < 3 {
+        return Err(AppError::BadRequest("Write a few words first.".into()));
+    }
+    let email = sent.email.unwrap_or_default().trim().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '@');
+    if !email.is_empty() && (email.len() > 200 || !email.contains('@') || !email.chars().all(plain)) {
+        return Err(AppError::BadRequest("That email address doesn't look right.".into()));
+    }
+    let kind = match sent.kind.as_deref() {
+        Some("problem") => "problem",
+        Some("idea") => "idea",
+        _ => "other",
+    };
+    let user_id = header_text(&headers, header::AUTHORIZATION)
+        .strip_prefix("Bearer ")
+        .and_then(|token| crate::auth::decode_jwt(token, &state.jwt_secret).ok())
+        .filter(|claims| claims.scope.is_none())
+        .map(|claims| claims.sub);
+    sqlx::query(
+        "INSERT INTO feedback (created_at, user_id, email, kind, text, app_version, os) \
+         VALUES (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(email)
+    .bind(kind)
+    .bind(text)
+    .bind(short_label(sent.version))
+    .bind(short_label(sent.os))
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
 /// Whether a path is one of the website's pages (not a picture, the search
 /// index or a file for crawlers).
 fn is_page(path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    path.is_empty() || path == "/download" || path == "/docs" || (path.starts_with("/docs/") && !path.starts_with("/docs/img/") && !path.ends_with(".json"))
+    path.is_empty() || path == "/download" || path == "/feedback" || path == "/docs" || (path.starts_with("/docs/") && !path.starts_with("/docs/img/") && !path.ends_with(".json"))
 }
 
 fn looks_automated(agent: &str) -> bool {
@@ -376,6 +447,46 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     .fetch_all(pool)
     .await?;
 
+    // The newest accounts, each with how much it has been used.
+    let people: Vec<(String, String, String, Option<String>, f64, f64, f64, String)> = sqlx::query_as(&format!(
+        "SELECT users.email, users.signed_in_with, date(users.created_at), date(users.last_seen_at), \
+           CAST((SELECT COUNT(*) FROM (SELECT day FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days') \
+                 UNION SELECT date(joined_at) FROM session_stays WHERE user_id = users.id AND date(joined_at) >= date('now', '-29 days'))) AS REAL), \
+           COALESCE((SELECT SUM({stay_hours}) FROM session_stays WHERE user_id = users.id AND date(joined_at) >= date('now', '-29 days')), 0.0), \
+           COALESCE((SELECT SUM(solo_minutes) / 60.0 FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days')), 0.0), \
+           COALESCE((SELECT app_version || ' ' || os FROM usage_days WHERE user_id = users.id ORDER BY day DESC LIMIT 1), '') \
+         FROM users WHERE {PEOPLE} ORDER BY users.created_at DESC LIMIT 300"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let people: Vec<Value> = people
+        .into_iter()
+        .map(|(email, how, joined, last_seen, days, session_hours, solo_hours, version)| {
+            json!({
+                "email": email,
+                "signs_in_with": if how.is_empty() { "unknown".to_string() } else { how },
+                "joined": joined,
+                "last_seen": last_seen.unwrap_or_default(),
+                "days_used_last_30": whole(days),
+                "hours_in_sessions_last_30": tenth(session_hours),
+                "hours_solo_last_30": tenth(solo_hours),
+                "version": version.trim(),
+            })
+        })
+        .collect();
+    let said: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT strftime('%Y-%m-%d %H:%M', feedback.created_at), \
+           CASE WHEN feedback.email != '' THEN feedback.email ELSE COALESCE((SELECT email FROM users WHERE id = feedback.user_id), '') END, \
+           feedback.kind, feedback.text, feedback.app_version, feedback.os \
+         FROM feedback ORDER BY feedback.id DESC LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+    let said: Vec<Value> = said
+        .into_iter()
+        .map(|(when, from, kind, text, version, os)| json!({ "when": when, "from": from, "kind": kind, "text": text, "version": format!("{version} {os}").trim() }))
+        .collect();
+
     Ok(json!({
         "as_of": sqlx::query_scalar::<_, String>("SELECT strftime('%Y-%m-%d %H:%M UTC', 'now')").fetch_one(pool).await?,
         "accounts": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM users WHERE {PEOPLE}")).await?),
@@ -390,6 +501,8 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "downloads_by_platform": named(platforms, "platform", "downloads"),
         "visitors_came_from_last_30_days": named(referrers, "site", "visits"),
         "pages_last_30_days": named(pages, "page", "views"),
+        "people": people,
+        "feedback": said,
     }))
 }
 
@@ -449,6 +562,20 @@ mod tests {
         assert_eq!(numbers["by_day"][0]["active_people"], 2);
         assert_eq!(numbers["app_versions_last_30_days"][0]["version"], "1.26.0 macos");
         assert_eq!(numbers["connections_by_server_region"][0]["connections"], 3);
+
+        // Each account, as the owner sees it.
+        signed_in_with(&pool, "ann", "github").await;
+        signed_in_with(&pool, "ann", "google").await;
+        let numbers = super::numbers(&pool).await.unwrap();
+        let person = |email: &str| numbers["people"].as_array().unwrap().iter().find(|person| person["email"] == email).unwrap().clone();
+        assert_eq!(person("ann@example.com")["signs_in_with"], "github", "the first way known is kept");
+        assert_eq!(person("ann@example.com")["days_used_last_30"], 1);
+        assert_eq!(person("ann@example.com")["hours_solo_last_30"], 0.3);
+        assert_eq!(person("ann@example.com")["version"], "1.26.0 macos");
+        assert_eq!(person("ben@example.com")["hours_in_sessions_last_30"], 1.0);
+        assert_eq!(person("cy@example.com")["last_seen"], "");
+        assert_ne!(person("ben@example.com")["last_seen"], "");
+        assert!(!numbers["people"].as_array().unwrap().iter().any(|person| person["email"].as_str().unwrap().ends_with("@blueprint.invalid")));
 
         // A restart ends whatever was left open.
         end_stays_left_open(&pool).await;

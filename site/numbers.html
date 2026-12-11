@@ -11,6 +11,7 @@ table { border-collapse: collapse; width: 100%; font-size: .95rem; }
 th, td { text-align: right; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
 th { color: var(--muted); font-weight: 500; }
+td:nth-child(4) { white-space: normal; min-width: 18em; }
 .scroll { overflow-x: auto; }
 h2 { margin-top: 40px; }
 </style>
@@ -60,6 +61,10 @@ function show(n) {
   section(out, "Coming back", table(["", ""], [["Used I the week before this one", n.came_back.active_the_week_before], ["Of them, used it again this week", n.came_back.of_them_active_this_week]]));
   section(out, "Day by day", table(["Day", "New accounts", "People who used I", "People in a session", "Hours in sessions", "Downloads", "Website visitors"],
     n.by_day.map(function (d) { return [d.day, d.new_accounts, d.active_people, d.people_in_sessions, d.hours_in_sessions, d.downloads, d.website_visitors]; })));
+  section(out, "People (newest first)", table(["Email", "Signs in with", "Joined", "Last seen", "Days used, last 30", "Hours in sessions", "Hours alone", "Version"],
+    n.people.map(function (p) { return [p.email, p.signs_in_with, p.joined, p.last_seen, p.days_used_last_30, p.hours_in_sessions_last_30, p.hours_solo_last_30, p.version]; })));
+  section(out, "What people told us (newest first)", table(["When", "From", "About", "What they said", "Version"],
+    n.feedback.map(function (f) { return [f.when, f.from, f.kind, f.text, f.version]; })));
   section(out, "Where the server carried connections", table(["Server region", "Connections"], list(n.connections_by_server_region, "region", "connections")));
   section(out, "Downloads by platform", table(["Platform", "Downloads"], list(n.downloads_by_platform, "platform", "downloads")));
   section(out, "App versions in use, last 30 days", table(["Version", "People"], list(n.app_versions_last_30_days, "version", "people")));

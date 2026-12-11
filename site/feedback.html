@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tell us about I</title>
+<meta name="description" content="Something broke in I, or something would make it better? Tell us here. It goes straight to the person who builds it.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>{{CSS}}
+textarea { width: 100%; min-height: 9em; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; resize: vertical; }
+.kinds { display: flex; gap: 16px; flex-wrap: wrap; }
+.kinds label { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+.kinds input { width: auto; flex: none; margin: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  {{NAV}}
+  <main class="stack" style="padding-block:40px 72px;max-width:44em">
+    <h1>Tell us about I</h1>
+    <p class="lede">Something broke, or something would make it better? It goes straight to the person who builds I.</p>
+    <form id="feedback">
+      <div class="kinds" role="radiogroup" aria-label="What is it about">
+        <label><input type="radio" name="kind" value="problem" checked> Something broke</label>
+        <label><input type="radio" name="kind" value="idea"> An idea</label>
+        <label><input type="radio" name="kind" value="other"> Something else</label>
+      </div>
+      <label for="feedback-text">What happened, or what would you like?</label>
+      <textarea id="feedback-text" required minlength="3" maxlength="4000" placeholder="What you were doing, what you expected, and what happened instead."></textarea>
+      <label for="feedback-email">Your email, if you want an answer</label>
+      <div class="row">
+        <input id="feedback-email" type="email" autocomplete="email" placeholder="you@example.com">
+        <button class="button" type="submit">Send</button>
+      </div>
+      <p class="note" id="feedback-note" role="status">We read every one. Please don't paste passwords or keys.</p>
+    </form>
+  </main>
+</div>
+<script>
+document.getElementById("feedback").addEventListener("submit", async function (event) {
+  event.preventDefault();
+  var note = document.getElementById("feedback-note");
+  note.classList.remove("error");
+  var from = new URLSearchParams(location.search);
+  try {
+    var response = await fetch("/feedback/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        text: document.getElementById("feedback-text").value,
+        email: document.getElementById("feedback-email").value,
+        kind: (document.querySelector("input[name=kind]:checked") || {}).value,
+        version: from.get("v") || "",
+        os: from.get("os") || ""
+      })
+    });
+    if (!response.ok) throw new Error();
+    note.textContent = "Thank you. It has been sent.";
+    event.target.reset();
+  } catch (_) {
+    note.classList.add("error");
+    note.textContent = "That didn't go through. Please try again in a minute.";
+  }
+});
+</script>
+</body>
+</html>
