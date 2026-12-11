@@ -19,6 +19,21 @@ use crate::models::{ChatMessage, Contract, Intent};
 use crate::symbols::{self, Symbol};
 use crate::team::{self, AgentActivity, TaskBoard};
 
+/// The most one session's shared copy holds: files and bytes, per lane.
+/// `MAX_SESSION_FILES` and `MAX_SESSION_MB` change them. Sharing this much
+/// was tried (10,000 files, 230 MB of a real repository): it works, and
+/// costs the server about half a gigabyte of memory while the session is live.
+fn session_ceiling() -> (usize, usize) {
+    static CEILING: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(|| {
+        let set = |name: &str, otherwise: usize| std::env::var(name).ok().and_then(|value| value.trim().parse().ok()).filter(|value| *value > 0).unwrap_or(otherwise);
+        (set("MAX_SESSION_FILES", 15_000), set("MAX_SESSION_MB", 300) * 1024 * 1024)
+    })
+}
+
+/// What the person sharing hears when the session can take no more.
+const SESSION_FULL: &str = "This session's shared copy is full, so the rest wasn't sent. For a repository this large, each teammate clones it and joins from their own copy: I then sends only what changes.";
+
 // A connection this far behind isn't slow, it's stalled: it gets dropped
 // (and resyncs from a fresh snapshot when it reconnects) rather than holding
 // an ever-growing queue in memory. Short of that, nothing is ever skipped.
@@ -133,6 +148,9 @@ struct SessionChannel {
     // Other branches' files, by branch then path. Kept apart from `files`,
     // so nothing that reads the main lane ever sees another branch's code.
     branch_files: HashMap<String, HashMap<String, String>>,
+    // The session has been told it holds as many files as it can: said
+    // once, not for every file turned away after that.
+    told_full: bool,
     // Stable per-session replica id per user, so a reconnecting client keeps
     // the same identity in the CRDT history instead of fragmenting across
     // multiple replica ids for the same person.
@@ -766,6 +784,7 @@ impl Hub {
                 buffers: HashMap::new(),
                 main_branch: None,
                 branch_files: HashMap::new(),
+                told_full: false,
                 next_replica_id: clock::ReplicaId::FIRST_COLLAB_ID.as_u16(),
                 presence: HashMap::new(),
                 total_messages: 0,
@@ -957,6 +976,35 @@ impl Hub {
                 map.get(session_id)?.branch_files.get(branch)?.get(path).cloned()
             }
         }
+    }
+
+    /// Whether the session can take `path` as one more file of `bytes`. A
+    /// file it already holds always can be updated. `Err(true)` the first
+    /// time it can't, `Err(false)` after that, so the sender hears it once.
+    ///
+    /// Every shared file is held in memory for as long as the session is
+    /// live, about twice its size: without a ceiling, one team sharing a
+    /// very large repository would take the server away from everyone.
+    pub async fn room_for_file(&self, session_id: &str, lane: &Lane, path: &str, bytes: usize) -> Result<(), bool> {
+        let (most_files, most_bytes) = session_ceiling();
+        let mut map = self.inner.write().await;
+        let Some(channel) = map.get_mut(session_id) else {
+            return Ok(());
+        };
+        let files = match lane {
+            Lane::Main => Some(&channel.files),
+            Lane::Branch(branch) => channel.branch_files.get(branch),
+        };
+        let full = files.is_some_and(|files| {
+            !files.contains_key(path)
+                && (files.len() >= most_files
+                    // Small sessions, nearly all of them, are never added up.
+                    || (files.len() >= 1_000 && files.values().map(String::len).sum::<usize>() + bytes > most_bytes))
+        });
+        if !full {
+            return Ok(());
+        }
+        Err(!std::mem::replace(&mut channel.told_full, true))
     }
 
     pub async fn save_file_in(&self, session_id: &str, lane: &Lane, path: String, content: String) {
@@ -3879,6 +3927,11 @@ async fn handle_client_message(
                 return Some(json!({"type": "file_accepted", "path": path, "hash": crate::patch::content_hash(&content)}));
             }
             let lane = state.hub.lane(session_id, connection_id).await;
+            // A session holds only so much: past that the sender is told
+            // once, and what was already shared stays as it is.
+            if let Err(first) = state.hub.room_for_file(session_id, &lane, &path, content.len()).await {
+                return first.then(|| crate::guard::notice(SESSION_FULL));
+            }
             // A starting point (the committed version, sent the first time
             // someone shares a file) only counts while the team has no copy:
             // over a teammate's change it would quietly undo it, and the
@@ -5102,6 +5155,24 @@ async fn trigger_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_holds_only_so_many_shared_files() {
+        let hub = Hub::new();
+        hub.add_peer("s1", "alice").await;
+        let (most_files, _) = session_ceiling();
+        assert_eq!(hub.room_for_file("s1", &Lane::Main, "a.rs", 10).await, Ok(()));
+        for index in 0..most_files {
+            hub.save_file_in("s1", &Lane::Main, format!("f{index}.txt"), "x".to_string()).await;
+        }
+        // Full: a new file is turned away, and the sender is told once.
+        assert_eq!(hub.room_for_file("s1", &Lane::Main, "new.txt", 10).await, Err(true));
+        assert_eq!(hub.room_for_file("s1", &Lane::Main, "other.txt", 10).await, Err(false));
+        // A file the session already holds can still change.
+        assert_eq!(hub.room_for_file("s1", &Lane::Main, "f0.txt", 10).await, Ok(()));
+        // Another branch has its own room.
+        assert_eq!(hub.room_for_file("s1", &Lane::Branch("feature".into()), "new.txt", 10).await, Ok(()));
+    }
 
     #[tokio::test]
     async fn presence_tracks_most_recent_open_path() {
