@@ -45,7 +45,7 @@ Darwin)
   curl -fL --progress-bar "$site/download/mac" -o "$work/I.dmg"
   mkdir "$work/disk"
   if ! hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null 2>&1; then
-    echo "The download couldn't be opened. Try again, or tell us at $site/feedback"
+    echo "The download couldn't be opened. Try again, or get I from $site/download"
     exit 1
   fi
   rm -rf "$where/I.app"
@@ -71,6 +71,11 @@ Linux)
   trap 'rm -rf "$work"' EXIT
   echo "Downloading I..."
   curl -fL --progress-bar "$site/download/linux" -o "$work/I.tar.gz"
+  # Until the Linux package is out, the link leads back to the download page.
+  if ! tar -tzf "$work/I.tar.gz" >/dev/null 2>&1; then
+    echo "I for Linux isn't out yet. Leave your email at $site/download and we'll write when it is."
+    exit 1
+  fi
   tar -xzf "$work/I.tar.gz" -C "$work"
   installer="$(find "$work" -maxdepth 2 -name install.sh | head -1)"
   if [ -z "$installer" ]; then

@@ -19,6 +19,13 @@ $setup = Join-Path $env:TEMP "I-setup.exe"
 Write-Host "Downloading I..."
 $ProgressPreference = "SilentlyContinue"
 Invoke-WebRequest -Uri "$site/download/windows" -OutFile $setup -UseBasicParsing
+# Until the Windows setup is out, the link leads back to the download page.
+$start = [System.IO.File]::ReadAllBytes($setup) | Select-Object -First 2
+if (-not ($start.Count -eq 2 -and $start[0] -eq 0x4D -and $start[1] -eq 0x5A)) {
+  Remove-Item $setup -ErrorAction SilentlyContinue
+  Write-Host "I for Windows isn't out yet. Leave your email at $site/download and we'll write when it is."
+  return
+}
 Write-Host "Installing I..."
 Start-Process -FilePath $setup -ArgumentList "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
 Remove-Item $setup -ErrorAction SilentlyContinue
