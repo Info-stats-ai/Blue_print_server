@@ -106,6 +106,8 @@ async fn main() {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build shared http client");
+    // The owner hears about downloads, new accounts and feedback.
+    usage::spawn_owner_notes(pool.clone(), http_client.clone());
 
     let state = AppState {
         pool,

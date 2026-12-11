@@ -36,6 +36,7 @@ h2 { margin-top: 40px; }
 var WORDS = {
   active_people: "People who used I", new_accounts: "New accounts", people_in_sessions: "People in a session",
   sessions_used: "Sessions used", sessions_with_two_or_more_people: "Sessions with 2 or more people",
+  collisions_avoided: "Collisions between people's AIs avoided",
   hours_in_sessions: "Hours in sessions", connections_carried: "Connections the server carried",
   hours_solo: "Hours working alone", downloads: "Downloads", website_visitors: "Website visitors",
   website_page_views: "Website pages viewed"
@@ -53,7 +54,7 @@ function list(rows, a, b) { return rows.map(function (r) { return [r[a], r[b]]; 
 function show(n) {
   var out = document.getElementById("numbers"); out.textContent = ""; out.hidden = false;
   out.appendChild(cell("p", "As of " + n.as_of + ". Days are counted in UTC."));
-  section(out, "Now", table(["", ""], [["Accounts", n.accounts], ["In a session right now", n.in_a_session_right_now], ["Sessions ever started", n.sessions_ever], ["On the waitlist", n.waitlist]]));
+  section(out, "Now", table(["", ""], [["Accounts", n.accounts], ["In a session right now", n.in_a_session_right_now], ["Sessions ever started", n.sessions_ever], ["Collisions avoided, ever", n.collisions_avoided_ever], ["On the waitlist", n.waitlist]]));
   var w = n.windows;
   section(out, "Use", table(["", "Today", "Last 7 days", "Last 30 days"], Object.keys(WORDS).map(function (k) {
     return [WORDS[k], w.today[k], w.last_7_days[k], w.last_30_days[k]];

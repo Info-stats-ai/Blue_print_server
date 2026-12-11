@@ -96,6 +96,29 @@ pub async fn notify_waitlist_signup(client: &reqwest::Client, signup: &str, tota
     Ok(())
 }
 
+/// Writes to the site's owner (the address in `WAITLIST_NOTIFY_EMAIL`):
+/// skipped quietly when that isn't set, an error when it is but sending
+/// isn't set up.
+pub async fn notify_owner(client: &reqwest::Client, subject: &str, text: &str) -> anyhow::Result<()> {
+    let Some(to) = std::env::var("WAITLIST_NOTIFY_EMAIL").ok().filter(|to| !to.trim().is_empty()) else {
+        return Ok(());
+    };
+    let api_key = std::env::var("RESEND_API_KEY").context("RESEND_API_KEY is not set")?;
+    let from = std::env::var("INVITE_FROM_EMAIL").context("INVITE_FROM_EMAIL is not set")?;
+    let response = client
+        .post("https://api.resend.com/emails")
+        .bearer_auth(api_key)
+        .json(&json!({ "from": from, "to": [to.trim()], "subject": subject, "text": text }))
+        .send()
+        .await
+        .context("failed to reach the email provider")?;
+    if !response.status().is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("email provider rejected the note to the owner: {body}");
+    }
+    Ok(())
+}
+
 /// Welcomes `signup` to the waitlist. Sent once per address (the signup
 /// handler only calls it for a new one), from `INVITE_FROM_EMAIL`.
 pub async fn send_waitlist_welcome(client: &reqwest::Client, signup: &str) -> anyhow::Result<()> {

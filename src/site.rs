@@ -23,6 +23,9 @@ const HOME: &str = include_str!("../site/index.html");
 const DOWNLOAD: &str = include_str!("../site/download.html");
 const NUMBERS: &str = include_str!("../site/numbers.html");
 const FEEDBACK: &str = include_str!("../site/feedback.html");
+/// The one-line installs: fetched by `curl … | sh` and `irm … | iex`.
+const INSTALL_SH: &str = include_str!("../site/install.sh");
+const INSTALL_PS1: &str = include_str!("../site/install.ps1");
 const DOCS: &str = include_str!("../site/docs.html");
 const SIGNIN: &str = include_str!("../site/signin.html");
 const PHONE: &str = include_str!("../site/phone.html");
@@ -134,27 +137,84 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         .zip(&offered)
         .map(|((key, name, kind), offered)| {
             let action = match (*offered, any) {
-                (true, _) => format!("<a class=\"button\" href=\"/download/{key}\">Download</a>"),
+                (true, _) => format!("<a class=\"button\" href=\"/download/{key}\" data-platform=\"{key}\">Download</a>"),
                 (false, true) => "<span class=\"muted\">Coming soon</span>".to_string(),
                 (false, false) => "<span class=\"muted\">Tester builds</span>".to_string(),
             };
             format!("      <div class=\"platform\"><span><b>{name}</b> <span class=\"muted\">{kind}</span></span>{action}</div>\n")
         })
         .collect();
-    let first_open = if offered[0] {
-        "    <h2>The first time you open it on a Mac</h2>\n\
-         \x20   <ol>\n\
-         \x20     <li>Open the file you downloaded and drag <b>I</b> into <b>Applications</b>.</li>\n\
-         \x20     <li>Open <b>I</b>. macOS says it can't check the app. Choose <b>Done</b>.</li>\n\
-         \x20     <li>Open <b>System Settings</b>, then <b>Privacy &amp; Security</b>. Near the bottom, next to I, choose <b>Open Anyway</b>.</li>\n\
-         \x20   </ol>\n\
-         \x20   <p class=\"muted\">You do this once. I isn't registered with Apple yet, so macOS asks before it opens the first time.</p>\n\
-         \x20   <h2>Then</h2>\n\
-         \x20   <p>Sign in once with GitHub, Google or your email. After that you can work alone, or start a session and invite your team.</p>\n\
-         \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>"
-    } else {
-        ""
-    };
+    // A command in a box, with a button that copies it.
+    let command = |text: &str| format!("<div class=\"command\"><code>{text}</code><button type=\"button\" class=\"copy\" data-copy=\"{text}\">Copy</button></div>");
+    let unix = "curl -fsSL https://i-ide.dev/install.sh | sh";
+    let windows = "irm https://i-ide.dev/install.ps1 | iex";
+    let mut first_open = String::new();
+    if any {
+        // The quickest way in, and on a Mac the one that opens without
+        // macOS stopping it: I isn't registered with Apple or Microsoft yet.
+        first_open.push_str("    <h2>Or install with one command</h2>\n");
+        if offered[0] || offered[2] {
+            let who = match (offered[0], offered[2]) {
+                (true, true) => "Mac or Linux",
+                (true, false) => "Mac",
+                _ => "Linux",
+            };
+            first_open.push_str(&format!(
+                "    <p><b>{who}</b>: open <b>Terminal</b>, paste this and press Return. It downloads I, installs it and opens it{}.</p>\n    {}\n",
+                if offered[0] { ", with no warning from macOS" } else { "" },
+                command(unix)
+            ));
+        }
+        if offered[1] {
+            first_open.push_str(&format!(
+                "    <p><b>Windows</b>: open <b>PowerShell</b>, paste this and press Enter. It downloads I's setup and runs it.</p>\n    {}\n",
+                command(windows)
+            ));
+        }
+        // Shown when Download is pressed: what to do with the file.
+        if offered[0] {
+            first_open.push_str(&format!(
+                "    <div class=\"after\" id=\"after-mac\" hidden>\n\
+                 \x20     <h2>Your download has started. To open it on a Mac</h2>\n\
+                 \x20     <ol>\n\
+                 \x20       <li>Open the file and drag <b>I</b> into <b>Applications</b>.</li>\n\
+                 \x20       <li>macOS won't open it by itself yet, because I isn't registered with Apple. Open <b>Terminal</b>, paste this and press Return:</li>\n\
+                 \x20     </ol>\n\
+                 \x20     {}\n\
+                 \x20     <p class=\"muted\">Without Terminal: open I, choose <b>Done</b> on the warning, then go to <b>System Settings &gt; Privacy &amp; Security</b> and choose <b>Open Anyway</b> next to I. Either way, you do it once.</p>\n\
+                 \x20   </div>\n",
+                command("xattr -dr com.apple.quarantine /Applications/I.app &amp;&amp; open /Applications/I.app")
+            ));
+        }
+        if offered[1] {
+            first_open.push_str(
+                "    <div class=\"after\" id=\"after-windows\" hidden>\n\
+                 \x20     <h2>Your download has started. To install it on Windows</h2>\n\
+                 \x20     <ol>\n\
+                 \x20       <li>Open the setup file.</li>\n\
+                 \x20       <li>If Windows says it protected your PC, choose <b>More info</b>, then <b>Run anyway</b>. I isn't registered with Microsoft yet.</li>\n\
+                 \x20       <li>Open <b>I</b> from the Start menu.</li>\n\
+                 \x20     </ol>\n\
+                 \x20   </div>\n",
+            );
+        }
+        if offered[2] {
+            first_open.push_str(&format!(
+                "    <div class=\"after\" id=\"after-linux\" hidden>\n\
+                 \x20     <h2>Your download has started. To install it on Linux</h2>\n\
+                 \x20     <p>In the folder with the file, run:</p>\n\
+                 \x20     {}\n\
+                 \x20   </div>\n",
+                command("tar -xzf I-linux-x86_64.tar.gz &amp;&amp; cd I-*-linux-x86_64 &amp;&amp; ./install.sh")
+            ));
+        }
+        first_open.push_str(
+            "    <h2>Then</h2>\n\
+             \x20   <p>Sign in once with GitHub, Google or your email. After that you can work alone, or start a session and invite your team.</p>\n\
+             \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>",
+        );
+    }
+    let first_open = first_open.as_str();
     let (lede, label, footer) = if any {
         (
             "Free to download. Sign in once when it opens, then work alone or with your team and everyone's AI in one live session.",
@@ -215,6 +275,8 @@ pub fn page(path: &str) -> Response {
             .into_response(),
         "/robots.txt" => plain(format!("User-agent: *\nAllow: /\nSitemap: {PUBLIC_SITE}/sitemap.xml\n"), "text/plain"),
         "/sitemap.xml" => plain(sitemap(), "application/xml"),
+        "/install.sh" => plain(INSTALL_SH.to_string(), "text/plain; charset=utf-8"),
+        "/install.ps1" => plain(INSTALL_PS1.to_string(), "text/plain; charset=utf-8"),
         // Google Search Console's other way of checking the site is the
         // owner's: a file it names, holding its own name.
         "/google8037f3b020bed852.html" => plain("google-site-verification: google8037f3b020bed852.html".to_string(), "text/html"),
@@ -542,9 +604,16 @@ mod tests {
         assert!(mac.contains("href=\"/download/mac\"") && mac.contains("Open Anyway") && mac.contains("Sign in once"));
         assert_eq!(mac.matches("Coming soon").count(), 2);
         assert!(!mac.contains("/download/windows") && !mac.contains("isn't publicly available") && !mac.contains("{{WAITLIST_LABEL}}") && !mac.contains("{{FOOTER}}"));
+        // Each offered system has its one-line install, and help that
+        // shows when Download is pressed.
+        assert!(mac.contains("curl -fsSL https://i-ide.dev/install.sh | sh") && mac.contains("id=\"after-mac\"") && !mac.contains("install.ps1"));
         // Windows alone: no Mac steps.
         let windows = download_page(|platform| (platform == "windows").then(|| "https://example.com/I.zip".to_string()));
         assert!(windows.contains("href=\"/download/windows\"") && !windows.contains("Open Anyway"));
+        assert!(windows.contains("irm https://i-ide.dev/install.ps1 | iex") && !windows.contains("install.sh"));
+        // The scripts themselves are served as plain text.
+        assert!(INSTALL_SH.starts_with("#!/bin/sh") && INSTALL_SH.contains("/download/mac") && INSTALL_SH.contains("/download/linux"));
+        assert!(INSTALL_PS1.contains("/download/windows"));
     }
 
     #[tokio::test]

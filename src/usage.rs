@@ -171,7 +171,96 @@ pub async fn download(State(state): State<AppState>, Path(platform): Path<String
     {
         eprintln!("usage: couldn't count a download: {error}");
     }
+    let counter = match platform.as_str() {
+        "mac" => &NEW_DOWNLOADS[0],
+        "windows" => &NEW_DOWNLOADS[1],
+        _ => &NEW_DOWNLOADS[2],
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Redirect::temporary(&link).into_response()
+}
+
+/// Downloads since the owner was last written to: Mac, Windows, Linux.
+static NEW_DOWNLOADS: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// How often the owner hears what is new: one email for everything since
+/// the last, so a busy day is a few dozen emails at most and the free
+/// allowance of the email service is left for invites.
+const OWNER_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// What happened since `since`, as the email to the owner says it; nothing
+/// when nothing did.
+async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Result<Option<(String, String)>, sqlx::Error> {
+    let accounts: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT email, signed_in_with FROM users WHERE {PEOPLE} AND julianday(created_at) > julianday(?) ORDER BY created_at LIMIT 50"
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let said: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT kind, CASE WHEN feedback.email != '' THEN feedback.email ELSE COALESCE((SELECT email FROM users WHERE id = feedback.user_id), 'someone') END, text \
+         FROM feedback WHERE julianday(created_at) > julianday(?) ORDER BY id LIMIT 20",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let downloaded: u64 = downloads.iter().sum();
+    if downloaded == 0 && accounts.is_empty() && said.is_empty() {
+        return Ok(None);
+    }
+    let counted = |count: usize, one: &str, many: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {many}") };
+    let mut headline = Vec::new();
+    let mut text = String::new();
+    if downloaded > 0 {
+        headline.push(counted(downloaded as usize, "download", "downloads"));
+        let parts: Vec<String> =
+            [("Mac", downloads[0]), ("Windows", downloads[1]), ("Linux", downloads[2])].iter().filter(|(_, count)| *count > 0).map(|(name, count)| format!("{name} {count}")).collect();
+        text.push_str(&format!("Downloads: {downloaded} ({})\nA download has no name on it: people are known once they sign in.\n\n", parts.join(", ")));
+    }
+    if !accounts.is_empty() {
+        headline.push(counted(accounts.len(), "new account", "new accounts"));
+        text.push_str("New accounts:\n");
+        for (email, how) in &accounts {
+            text.push_str(&format!("- {email}{}\n", if how.is_empty() { String::new() } else { format!(" (signed in with {how})") }));
+        }
+        text.push('\n');
+    }
+    if !said.is_empty() {
+        headline.push(counted(said.len(), "message from a user", "messages from users"));
+        text.push_str("What people told us:\n");
+        for (kind, from, words) in &said {
+            let words: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+            text.push_str(&format!("- {from} ({kind}): {words}\n"));
+        }
+        text.push('\n');
+    }
+    text.push_str("All the numbers: https://i-ide.dev/numbers\n");
+    Ok(Some((format!("I: {}", headline.join(", ")), text)))
+}
+
+/// Starts the task that writes to the owner when there is something new:
+/// downloads, new accounts, and what people said.
+pub fn spawn_owner_notes(pool: SqlitePool, client: reqwest::Client) {
+    tokio::spawn(async move {
+        let now = || async { sqlx::query_scalar::<_, String>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')").fetch_one(&pool).await.unwrap_or_default() };
+        let mut since = now().await;
+        loop {
+            tokio::time::sleep(OWNER_NOTE_EVERY).await;
+            let until = now().await;
+            let downloads = [0, 1, 2].map(|at| NEW_DOWNLOADS[at].swap(0, std::sync::atomic::Ordering::Relaxed));
+            match owner_note(&pool, &since, downloads).await {
+                Ok(Some((subject, text))) => {
+                    if let Err(error) = crate::email::notify_owner(&client, &subject, &text).await {
+                        eprintln!("usage: couldn't write to the owner: {error:#}");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("usage: couldn't gather what is new for the owner: {error}"),
+            }
+            since = until;
+        }
+    });
 }
 
 /// What someone tells us on the feedback page.
@@ -384,6 +473,7 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
                 "sessions_used": whole(one(pool, &format!("SELECT CAST(COUNT(DISTINCT session_id) AS REAL) FROM session_stays WHERE {stays}")).await?),
                 "sessions_with_two_or_more_people": whole(one(pool, &together).await?),
                 "hours_in_sessions": tenth(one(pool, &format!("SELECT SUM({stay_hours}) FROM session_stays WHERE {stays}")).await?),
+                "collisions_avoided": whole(one(pool, &format!("SELECT CAST(SUM(count) AS REAL) FROM conflict_daily WHERE kind IN ('divergence', 'lane_warning', 'agent_collision') AND {}", in_window("day", days))).await?),
                 "connections_carried": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM session_stays WHERE {stays}")).await?),
                 "hours_solo": tenth(one(pool, &format!("SELECT SUM(solo_minutes) / 60.0 FROM usage_days WHERE {}", in_window("day", days))).await?),
                 "downloads": whole(one(pool, &format!("SELECT CAST(SUM(count) AS REAL) FROM download_days WHERE {}", in_window("day", days))).await?),
@@ -498,6 +588,7 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "accounts": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM users WHERE {PEOPLE}")).await?),
         "waitlist": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM waitlist").await?),
         "sessions_ever": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM sessions").await?),
+        "collisions_avoided_ever": whole(one(pool, "SELECT CAST(SUM(count) AS REAL) FROM conflict_daily WHERE kind IN ('divergence', 'lane_warning', 'agent_collision')").await?),
         "in_a_session_right_now": whole(one(pool, "SELECT CAST(COUNT(DISTINCT user_id) AS REAL) FROM session_stays WHERE left_at IS NULL").await?),
         "windows": windows,
         "came_back": { "active_the_week_before": whole(week_before), "of_them_active_this_week": whole(came_back) },
@@ -586,6 +677,20 @@ mod tests {
         assert_eq!(person("cy@example.com")["last_seen"], "");
         assert_ne!(person("ben@example.com")["last_seen"], "");
         assert!(!numbers["people"].as_array().unwrap().iter().any(|person| person["email"].as_str().unwrap().ends_with("@blueprint.invalid")));
+
+        // The note to the owner: nothing when nothing is new, otherwise one
+        // email with all of it.
+        assert_eq!(owner_note(&pool, "2999-01-01T00:00:00Z", [0, 0, 0]).await.unwrap(), None);
+        sqlx::query("INSERT INTO feedback (created_at, user_id, kind, text) VALUES (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'ann', 'idea', 'A dark\n  theme please')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (subject, text) = owner_note(&pool, "2000-01-01T00:00:00Z", [2, 0, 1]).await.unwrap().unwrap();
+        assert!(subject.starts_with("I: 3 downloads, ") && subject.ends_with("1 message from a user"), "{subject}");
+        assert!(text.contains("Downloads: 3 (Mac 2, Linux 1)"));
+        assert!(text.contains("- ann@example.com (signed in with github)") && text.contains("- cy@example.com\n"));
+        assert!(text.contains("- ann@example.com (idea): A dark theme please"));
+        assert!(!text.contains("blueprint.invalid"));
 
         // A restart ends whatever was left open.
         end_stays_left_open(&pool).await;

@@ -6,7 +6,12 @@
 <title>Download I: the code editor for teams and their AIs</title>
 <meta name="description" content="Download I for Mac, Windows and Linux. Free to start: sign in once, then work alone or with your team and everyone's AI in one live session.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
-<style>{{CSS}}</style>
+<style>{{CSS}}
+.command { display: flex; gap: 12px; align-items: center; justify-content: space-between; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-block: 8px 16px; }
+.command code { font: 500 .9rem/1.5 "Geist Mono", ui-monospace, monospace; overflow-x: auto; white-space: nowrap; }
+.command .copy { flex: none; font: 500 .8rem/1 var(--body); color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+.after { border: 1px solid var(--line); border-radius: 12px; padding: 4px 20px 12px; margin-block: 24px; }
+</style>
 </head>
 <body>
 <div class="wrap">
@@ -30,6 +35,23 @@
   <footer>{{FOOTER}}</footer>
 </div>
 <script>
+// A command's Copy button, and what to do next when Download is pressed.
+document.addEventListener("click", function (event) {
+  var copy = event.target.closest("[data-copy]");
+  if (copy) {
+    navigator.clipboard.writeText(copy.getAttribute("data-copy")).then(function () {
+      copy.textContent = "Copied";
+      setTimeout(function () { copy.textContent = "Copy"; }, 1500);
+    });
+    return;
+  }
+  var download = event.target.closest("a[data-platform]");
+  if (download) {
+    document.querySelectorAll(".after").forEach(function (panel) { panel.hidden = true; });
+    var next = document.getElementById("after-" + download.getAttribute("data-platform"));
+    if (next) { next.hidden = false; next.scrollIntoView({ behavior: "smooth", block: "center" }); }
+  }
+});
 document.getElementById("waitlist").addEventListener("submit", async function (event) {
   event.preventDefault();
   var note = document.getElementById("waitlist-note");
