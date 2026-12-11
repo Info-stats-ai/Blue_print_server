@@ -1,0 +1,475 @@
+//! Who uses I and how much: what the owner shows when asked for numbers.
+//!
+//! Counted: the days an account had the app open, its time alone and in
+//! sessions, each stay in a session this server carried, and how many
+//! installers and website pages were fetched. Never counted: code, file
+//! names, messages, or anyone's network address.
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Extension, Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use std::net::SocketAddr;
+
+use crate::AppState;
+use crate::auth::AuthUser;
+use crate::errors::AppError;
+use crate::models::OkResponse;
+
+/// What the app sends: once when it starts (`open`), then every few minutes
+/// while a project is in front (`beat`), with how the person is working.
+#[derive(Debug, Deserialize)]
+pub struct Ping {
+    pub event: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub os: Option<String>,
+}
+
+/// The most minutes one beat may add: the app sends one every ten.
+const MOST_MINUTES_A_BEAT: u32 = 15;
+
+/// Only letters, digits, dots and dashes, and not much of them: these two
+/// come from the app and are shown back to the owner.
+fn short_label(text: Option<String>) -> String {
+    text.unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(24).collect()
+}
+
+/// `POST /usage/ping`, signed in.
+pub async fn ping(
+    State(state): State<AppState>,
+    Extension(AuthUser(user_id)): Extension<AuthUser>,
+    Json(ping): Json<Ping>,
+) -> Result<Json<OkResponse>, AppError> {
+    let opened = i64::from(ping.event == "open");
+    // Time in a session is measured here, from the connection itself, so
+    // only time alone is taken from the app.
+    let solo = match (ping.event.as_str(), ping.mode.as_deref()) {
+        ("beat", Some("solo")) => i64::from(ping.minutes.unwrap_or(0).min(MOST_MINUTES_A_BEAT)),
+        _ => 0,
+    };
+    record_ping(&state.pool, &user_id, opened, solo, &short_label(ping.version), &short_label(ping.os)).await?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+async fn record_ping(pool: &SqlitePool, user_id: &str, opened: i64, solo: i64, version: &str, os: &str) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO usage_days (user_id, day, opens, solo_minutes, app_version, os) \
+         VALUES (?, date('now'), ?, ?, ?, ?) \
+         ON CONFLICT(user_id, day) DO UPDATE SET \
+           opens = opens + excluded.opens, \
+           solo_minutes = solo_minutes + excluded.solo_minutes, \
+           app_version = CASE WHEN excluded.app_version = '' THEN app_version ELSE excluded.app_version END, \
+           os = CASE WHEN excluded.os = '' THEN os ELSE excluded.os END",
+    )
+    .bind(user_id)
+    .bind(opened)
+    .bind(solo)
+    .bind(version)
+    .bind(os)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Where this server runs, as its host names it.
+fn region() -> String {
+    std::env::var("RAILWAY_REPLICA_REGION").unwrap_or_else(|_| "local".to_string())
+}
+
+/// Someone's app connected to a session: the stay starts. Returns what
+/// `left` needs to end it.
+pub async fn arrived(pool: &SqlitePool, session_id: &str, user_id: &str) -> Option<i64> {
+    sqlx::query(
+        "INSERT INTO session_stays (session_id, user_id, joined_at, region) \
+         VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(region())
+    .execute(pool)
+    .await
+    .map(|done| done.last_insert_rowid())
+    .map_err(|error| eprintln!("usage: couldn't note a stay: {error}"))
+    .ok()
+}
+
+/// The connection is gone: the stay ends.
+pub async fn left(pool: &SqlitePool, stay: Option<i64>) {
+    let Some(stay) = stay else {
+        return;
+    };
+    if let Err(error) = sqlx::query("UPDATE session_stays SET left_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ? AND left_at IS NULL")
+        .bind(stay)
+        .execute(pool)
+        .await
+    {
+        eprintln!("usage: couldn't end a stay: {error}");
+    }
+}
+
+/// At start: whoever was connected when the server last stopped is no
+/// longer, as of now. (A restart takes seconds, so "now" is close.)
+pub async fn end_stays_left_open(pool: &SqlitePool) {
+    if let Err(error) =
+        sqlx::query("UPDATE session_stays SET left_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE left_at IS NULL").execute(pool).await
+    {
+        eprintln!("usage: couldn't end the stays left open: {error}");
+    }
+}
+
+/// Where each platform's installer is fetched from, if it is offered: set
+/// per platform, so the files can sit on any host.
+pub fn installer(platform: &str) -> Option<String> {
+    let name = match platform {
+        "mac" => "DOWNLOAD_MAC",
+        "windows" => "DOWNLOAD_WINDOWS",
+        "linux" => "DOWNLOAD_LINUX",
+        _ => return None,
+    };
+    std::env::var(name).ok().map(|link| link.trim().to_string()).filter(|link| link.starts_with("https://"))
+}
+
+/// `GET /download/{platform}`: counts it, then sends the browser to the file.
+pub async fn download(State(state): State<AppState>, Path(platform): Path<String>) -> Response {
+    let Some(link) = installer(&platform) else {
+        return Redirect::temporary("/download").into_response();
+    };
+    if let Err(error) = sqlx::query(
+        "INSERT INTO download_days (day, platform, count) VALUES (date('now'), ?, 1) \
+         ON CONFLICT(day, platform) DO UPDATE SET count = count + 1",
+    )
+    .bind(&platform)
+    .execute(&state.pool)
+    .await
+    {
+        eprintln!("usage: couldn't count a download: {error}");
+    }
+    Redirect::temporary(&link).into_response()
+}
+
+/// Whether a path is one of the website's pages (not a picture, the search
+/// index or a file for crawlers).
+fn is_page(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    path.is_empty() || path == "/download" || path == "/docs" || (path.starts_with("/docs/") && !path.starts_with("/docs/img/") && !path.ends_with(".json"))
+}
+
+fn looks_automated(agent: &str) -> bool {
+    let agent = agent.to_ascii_lowercase();
+    agent.is_empty() || ["bot", "crawl", "spider", "curl", "wget", "python", "monitor", "preview", "headless"].iter().any(|mark| agent.contains(mark))
+}
+
+/// A website page is being shown: counts the page, the visitor (once a day)
+/// and the site they came from. Runs beside the answer, never before it.
+pub fn count_page(state: &AppState, request: &Request) {
+    let path = request.uri().path().trim_end_matches('/').to_string();
+    let headers = request.headers();
+    let agent = header_text(headers, header::USER_AGENT);
+    if request.method() != axum::http::Method::GET || !is_page(&path) || looks_automated(&agent) {
+        return;
+    }
+    let path = if path.is_empty() { "/".to_string() } else { path };
+    let address = header_text(headers, "x-real-ip");
+    let address = if address.is_empty() {
+        request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(address)| address.ip().to_string()).unwrap_or_default()
+    } else {
+        address
+    };
+    let from = referrer_host(&header_text(headers, header::REFERER));
+    let (pool, secret) = (state.pool.clone(), state.jwt_secret.clone());
+    tokio::spawn(async move {
+        let day: String = sqlx::query_scalar("SELECT date('now')").fetch_one(&pool).await.unwrap_or_default();
+        let visitor = visitor_mark(&secret, &day, &address, &agent);
+        let counted = async {
+            sqlx::query("INSERT INTO page_view_days (day, path, count) VALUES (?, ?, 1) ON CONFLICT(day, path) DO UPDATE SET count = count + 1")
+                .bind(&day)
+                .bind(&path)
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT OR IGNORE INTO visitor_days (day, visitor) VALUES (?, ?)").bind(&day).bind(&visitor).execute(&pool).await?;
+            if let Some(host) = from {
+                sqlx::query("INSERT INTO referrer_days (day, host, count) VALUES (?, ?, 1) ON CONFLICT(day, host) DO UPDATE SET count = count + 1")
+                    .bind(&day)
+                    .bind(&host)
+                    .execute(&pool)
+                    .await?;
+            }
+            Ok::<(), sqlx::Error>(())
+        };
+        if let Err(error) = counted.await {
+            eprintln!("usage: couldn't count a page view: {error}");
+        }
+    });
+}
+
+fn header_text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> String {
+    headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().trim().to_string()
+}
+
+/// The site a visitor came from, without the page or anything after it;
+/// nothing for our own pages.
+fn referrer_host(referrer: &str) -> Option<String> {
+    let rest = referrer.strip_prefix("https://").or_else(|| referrer.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim_start_matches("www.").to_ascii_lowercase();
+    let plain = !host.is_empty() && host.len() <= 60 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    (plain && host != "i-ide.dev").then_some(host)
+}
+
+/// One visitor on one day, as a mark that can't be turned back into their
+/// address and is different the next day.
+fn visitor_mark(secret: &str, day: &str, address: &str, agent: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [secret, day, address, agent] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn same_key(given: &str, expected: &str) -> bool {
+    let (given, expected) = (given.as_bytes(), expected.as_bytes());
+    // Every byte is looked at whatever the outcome, so how long this takes
+    // says nothing about where a wrong key first differs.
+    given.len() == expected.len() && given.iter().zip(expected).fold(0u8, |differs, (a, b)| differs | (a ^ b)) == 0
+}
+
+/// `GET /admin/numbers`: the owner's numbers, for whoever holds the key the
+/// owner set as `NUMBERS_KEY`. With no key set there is no such page.
+pub async fn numbers_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(expected) = std::env::var("NUMBERS_KEY").ok().filter(|key| key.len() >= 16) else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    let given = header_text(&headers, header::AUTHORIZATION);
+    if !same_key(given.strip_prefix("Bearer ").unwrap_or_default(), &expected) {
+        return (StatusCode::UNAUTHORIZED, "That key isn't right.").into_response();
+    }
+    match numbers(&state.pool).await {
+        Ok(numbers) => ([(header::CACHE_CONTROL, "no-store")], Json(numbers)).into_response(),
+        Err(error) => {
+            eprintln!("usage: couldn't add up the numbers: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "The numbers couldn't be added up.").into_response()
+        }
+    }
+}
+
+async fn one(pool: &SqlitePool, sql: &str) -> Result<f64, sqlx::Error> {
+    let value: Option<f64> = sqlx::query_scalar(sql).fetch_one(pool).await?;
+    Ok(value.unwrap_or(0.0))
+}
+
+/// People who had the app open or were in a session, in the last `days`
+/// days counting today.
+fn active_people(days: u32) -> String {
+    let since = days.saturating_sub(1);
+    format!(
+        "SELECT CAST(COUNT(*) AS REAL) FROM (\
+           SELECT user_id FROM usage_days WHERE day >= date('now', '-{since} days') \
+           UNION SELECT user_id FROM session_stays WHERE date(joined_at) >= date('now', '-{since} days'))"
+    )
+}
+
+fn in_window(column: &str, days: u32) -> String {
+    format!("{column} >= date('now', '-{} days')", days.saturating_sub(1))
+}
+
+/// Accounts that are people: the server's own two (its AI and its
+/// checkpoint keeper) are not.
+const PEOPLE: &str = "email NOT LIKE '%@blueprint.invalid'";
+
+/// Everything the owner is shown, added up from what is stored.
+pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
+    let whole = |value: f64| value.round() as i64;
+    let tenth = |value: f64| (value * 10.0).round() / 10.0;
+    let stay_hours = "(julianday(COALESCE(left_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))) - julianday(joined_at)) * 24.0";
+
+    let mut windows = serde_json::Map::new();
+    for (name, days) in [("today", 1u32), ("last_7_days", 7), ("last_30_days", 30)] {
+        let stays = in_window("date(joined_at)", days);
+        let together = format!(
+            "SELECT CAST(COUNT(*) AS REAL) FROM (SELECT session_id FROM session_stays WHERE {stays} GROUP BY session_id HAVING COUNT(DISTINCT user_id) >= 2)"
+        );
+        windows.insert(
+            name.to_string(),
+            json!({
+                "active_people": whole(one(pool, &active_people(days)).await?),
+                "new_accounts": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM users WHERE {PEOPLE} AND {}", in_window("date(created_at)", days))).await?),
+                "people_in_sessions": whole(one(pool, &format!("SELECT CAST(COUNT(DISTINCT user_id) AS REAL) FROM session_stays WHERE {stays}")).await?),
+                "sessions_used": whole(one(pool, &format!("SELECT CAST(COUNT(DISTINCT session_id) AS REAL) FROM session_stays WHERE {stays}")).await?),
+                "sessions_with_two_or_more_people": whole(one(pool, &together).await?),
+                "hours_in_sessions": tenth(one(pool, &format!("SELECT SUM({stay_hours}) FROM session_stays WHERE {stays}")).await?),
+                "connections_carried": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM session_stays WHERE {stays}")).await?),
+                "hours_solo": tenth(one(pool, &format!("SELECT SUM(solo_minutes) / 60.0 FROM usage_days WHERE {}", in_window("day", days))).await?),
+                "downloads": whole(one(pool, &format!("SELECT CAST(SUM(count) AS REAL) FROM download_days WHERE {}", in_window("day", days))).await?),
+                "website_visitors": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM visitor_days WHERE {}", in_window("day", days))).await?),
+                "website_page_views": whole(one(pool, &format!("SELECT CAST(SUM(count) AS REAL) FROM page_view_days WHERE {}", in_window("day", days))).await?),
+            }),
+        );
+    }
+
+    // Of the people active in the week before this one, how many were
+    // active again this week.
+    let before = "SELECT user_id FROM usage_days WHERE day >= date('now', '-13 days') AND day < date('now', '-6 days') \
+                  UNION SELECT user_id FROM session_stays WHERE date(joined_at) >= date('now', '-13 days') AND date(joined_at) < date('now', '-6 days')";
+    let this_week = "SELECT user_id FROM usage_days WHERE day >= date('now', '-6 days') \
+                     UNION SELECT user_id FROM session_stays WHERE date(joined_at) >= date('now', '-6 days')";
+    let week_before = one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM ({before})")).await?;
+    let came_back = one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM ({before}) WHERE user_id IN ({this_week})")).await?;
+
+    let days: Vec<(String, f64, f64, f64, f64, f64, f64)> = sqlx::query_as(&format!(
+        "WITH RECURSIVE span(day) AS (SELECT date('now', '-29 days') UNION ALL SELECT date(day, '+1 day') FROM span WHERE day < date('now')) \
+         SELECT span.day, \
+           CAST((SELECT COUNT(*) FROM users WHERE {PEOPLE} AND date(created_at) = span.day) AS REAL), \
+           CAST((SELECT COUNT(*) FROM (SELECT user_id FROM usage_days WHERE day = span.day UNION SELECT user_id FROM session_stays WHERE date(joined_at) = span.day)) AS REAL), \
+           CAST((SELECT COUNT(DISTINCT user_id) FROM session_stays WHERE date(joined_at) = span.day) AS REAL), \
+           COALESCE((SELECT SUM({stay_hours}) FROM session_stays WHERE date(joined_at) = span.day), 0.0), \
+           CAST(COALESCE((SELECT SUM(count) FROM download_days WHERE day = span.day), 0) AS REAL), \
+           CAST((SELECT COUNT(*) FROM visitor_days WHERE day = span.day) AS REAL) \
+         FROM span ORDER BY span.day DESC"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let days: Vec<Value> = days
+        .into_iter()
+        .map(|(day, accounts, active, in_sessions, hours, downloads, visitors)| {
+            json!({
+                "day": day,
+                "new_accounts": whole(accounts),
+                "active_people": whole(active),
+                "people_in_sessions": whole(in_sessions),
+                "hours_in_sessions": tenth(hours),
+                "downloads": whole(downloads),
+                "website_visitors": whole(visitors),
+            })
+        })
+        .collect();
+
+    let named = |rows: Vec<(String, f64)>, name: &str, count: &str| -> Vec<Value> {
+        rows.into_iter().map(|(label, total)| json!({ name: if label.is_empty() { "unknown".to_string() } else { label }, count: whole(total) })).collect()
+    };
+    let regions: Vec<(String, f64)> =
+        sqlx::query_as("SELECT region, CAST(COUNT(*) AS REAL) FROM session_stays GROUP BY region ORDER BY 2 DESC").fetch_all(pool).await?;
+    let versions: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT app_version || ' ' || os, CAST(COUNT(DISTINCT user_id) AS REAL) FROM usage_days WHERE day >= date('now', '-29 days') GROUP BY 1 ORDER BY 2 DESC LIMIT 12",
+    )
+    .fetch_all(pool)
+    .await?;
+    let platforms: Vec<(String, f64)> =
+        sqlx::query_as("SELECT platform, CAST(SUM(count) AS REAL) FROM download_days GROUP BY platform ORDER BY 2 DESC").fetch_all(pool).await?;
+    let referrers: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT host, CAST(SUM(count) AS REAL) FROM referrer_days WHERE day >= date('now', '-29 days') GROUP BY host ORDER BY 2 DESC LIMIT 12",
+    )
+    .fetch_all(pool)
+    .await?;
+    let pages: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT path, CAST(SUM(count) AS REAL) FROM page_view_days WHERE day >= date('now', '-29 days') GROUP BY path ORDER BY 2 DESC LIMIT 12",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(json!({
+        "as_of": sqlx::query_scalar::<_, String>("SELECT strftime('%Y-%m-%d %H:%M UTC', 'now')").fetch_one(pool).await?,
+        "accounts": whole(one(pool, &format!("SELECT CAST(COUNT(*) AS REAL) FROM users WHERE {PEOPLE}")).await?),
+        "waitlist": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM waitlist").await?),
+        "sessions_ever": whole(one(pool, "SELECT CAST(COUNT(*) AS REAL) FROM sessions").await?),
+        "in_a_session_right_now": whole(one(pool, "SELECT CAST(COUNT(DISTINCT user_id) AS REAL) FROM session_stays WHERE left_at IS NULL").await?),
+        "windows": windows,
+        "came_back": { "active_the_week_before": whole(week_before), "of_them_active_this_week": whole(came_back) },
+        "by_day": days,
+        "connections_by_server_region": named(regions, "region", "connections"),
+        "app_versions_last_30_days": named(versions, "version", "people"),
+        "downloads_by_platform": named(platforms, "platform", "downloads"),
+        "visitors_came_from_last_30_days": named(referrers, "site", "visits"),
+        "pages_last_30_days": named(pages, "page", "views"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn account(pool: &SqlitePool, id: &str) {
+        sqlx::query("INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, 'x', ?)")
+            .bind(id)
+            .bind(format!("{id}@example.com"))
+            .bind(chrono::Utc::now())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_numbers_add_up_from_what_was_stored() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        // A new database may come with accounts of its own.
+        let before = numbers(&pool).await.unwrap();
+        let (had, had_today) = (before["accounts"].as_i64().unwrap(), before["windows"]["today"]["new_accounts"].as_i64().unwrap());
+        for id in ["ann", "ben", "cy"] {
+            account(&pool, id).await;
+        }
+        // Ann opens the app and works alone; a beat can't claim more than its share.
+        record_ping(&pool, "ann", 1, 0, "1.26.0", "macos").await.unwrap();
+        record_ping(&pool, "ann", 0, 10, "1.26.0", "macos").await.unwrap();
+        record_ping(&pool, "ann", 0, 10, "", "").await.unwrap();
+        // Ann and Ben are in one session together; Ben also sits alone in another.
+        let ann = arrived(&pool, "s1", "ann").await;
+        let ben = arrived(&pool, "s1", "ben").await;
+        let alone = arrived(&pool, "s2", "ben").await;
+        left(&pool, ann).await;
+        left(&pool, alone).await;
+        // Ben's first stay was an hour long and is still open.
+        sqlx::query("UPDATE session_stays SET joined_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') WHERE id = ?")
+            .bind(ben.unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let numbers = numbers(&pool).await.unwrap();
+        assert_eq!(numbers["accounts"], had + 3);
+        assert_eq!(numbers["in_a_session_right_now"], 1);
+        let today = &numbers["windows"]["today"];
+        assert_eq!(today["active_people"], 2, "Cy signed up and never opened it");
+        assert_eq!(today["new_accounts"], had_today + 3);
+        assert_eq!(today["people_in_sessions"], 2);
+        assert_eq!(today["sessions_used"], 2);
+        assert_eq!(today["sessions_with_two_or_more_people"], 1);
+        assert_eq!(today["connections_carried"], 3);
+        assert_eq!(today["hours_in_sessions"], 1.0);
+        assert_eq!(today["hours_solo"], 0.3);
+        assert_eq!(numbers["by_day"].as_array().unwrap().len(), 30);
+        assert_eq!(numbers["by_day"][0]["active_people"], 2);
+        assert_eq!(numbers["app_versions_last_30_days"][0]["version"], "1.26.0 macos");
+        assert_eq!(numbers["connections_by_server_region"][0]["connections"], 3);
+
+        // A restart ends whatever was left open.
+        end_stays_left_open(&pool).await;
+        assert_eq!(super::numbers(&pool).await.unwrap()["in_a_session_right_now"], 0);
+    }
+
+    #[test]
+    fn only_pages_people_read_are_counted() {
+        assert!(is_page("/") && is_page("") && is_page("/download") && is_page("/docs/chat"));
+        assert!(!is_page("/logo.png") && !is_page("/docs/img/a.png") && !is_page("/docs/search.json") && !is_page("/robots.txt"));
+        assert!(looks_automated("Googlebot/2.1") && looks_automated("curl/8.7") && looks_automated(""));
+        assert!(!looks_automated("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15"));
+        assert_eq!(referrer_host("https://news.ycombinator.com/item?id=1").as_deref(), Some("news.ycombinator.com"));
+        assert_eq!(referrer_host("https://www.google.com/").as_deref(), Some("google.com"));
+        assert_eq!(referrer_host("https://i-ide.dev/docs"), None);
+        assert_eq!(referrer_host("not a link"), None);
+        // The same visitor is one mark on one day and another the next.
+        let mark = visitor_mark("s", "2026-12-11", "203.0.113.7", "Safari");
+        assert_eq!(mark, visitor_mark("s", "2026-12-11", "203.0.113.7", "Safari"));
+        assert_ne!(mark, visitor_mark("s", "2026-12-12", "203.0.113.7", "Safari"));
+        assert!(!mark.contains("203"));
+        assert!(same_key("abcdefghijklmnop", "abcdefghijklmnop") && !same_key("abcdefghijklmnoq", "abcdefghijklmnop") && !same_key("abc", "abcdefghijklmnop"));
+    }
+}

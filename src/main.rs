@@ -28,6 +28,7 @@ mod stats;
 mod store;
 mod symbols;
 mod team;
+mod usage;
 mod ws;
 
 use axum::routing::{any, get, post, put};
@@ -97,6 +98,8 @@ async fn main() {
     let pool = db::init_pool(&database_url)
         .await
         .expect("failed to initialize database");
+    // Nobody is connected yet: stays left open by the last stop end here.
+    usage::end_stays_left_open(&pool).await;
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -207,6 +210,10 @@ async fn main() {
         .route("/join/{id}", get(github::join_page))
         .route("/j/{code}", get(handlers::short_join_page))
         .route("/auth/signin", get(site::signin))
+        // An installer: counted, then fetched from where it is kept.
+        .route("/download/{platform}", get(usage::download))
+        // The owner's numbers, for whoever holds the owner's key.
+        .route("/admin/numbers", get(usage::numbers_handler))
         // The extension store, in the shape the IDE's extension host expects.
         .route("/api/extensions", get(extensions::search))
         .route("/api/extensions/updates", get(extensions::updates))
@@ -246,6 +253,7 @@ async fn main() {
         .route("/intent/{id}", put(handlers::update_intent))
         .route("/intents", get(handlers::list_intents))
         .route("/metrics/weekly", get(stats::weekly))
+        .route("/usage/ping", post(usage::ping))
         .route("/sessions/{id}/github", put(github::link_repo))
         .route(
             "/plans",

@@ -234,6 +234,7 @@ pub async fn open(State(state): State<AppState>, Path(params): Path<HashMap<Stri
 /// preview cookie, if there is one.
 pub async fn fallback(State(state): State<AppState>, request: Request) -> Response {
     let Some(token) = cookie_token(request.headers()) else {
+        crate::usage::count_page(&state, &request);
         return crate::site::page(request.uri().path());
     };
     let path = request

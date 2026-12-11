@@ -2807,6 +2807,8 @@ async fn handle_socket(
     } else {
         state.hub.add_peer(&session_id, &user_id).await
     };
+    // The stay is noted for the owner's numbers; a phone looking in isn't one.
+    let stay = if watching { None } else { crate::usage::arrived(&state.pool, &session_id, &user_id).await };
     // One place per person: joining from another window or computer moves
     // the session there, so nobody shows up twice (or as two leaders). A
     // phone looking in isn't such a place.
@@ -2995,6 +2997,7 @@ async fn handle_socket(
         .is_err()
     {
         state.hub.unsubscribe(&session_id, connection.id).await;
+        crate::usage::left(&state.pool, stay).await;
         if !watching {
             state.hub.remove_peer(&session_id, &user_id).await;
         }
@@ -3093,6 +3096,7 @@ async fn handle_socket(
     }
 
     state.hub.unsubscribe(&session_id, connection.id).await;
+    crate::usage::left(&state.pool, stay).await;
     if watching {
         // It was never counted as the person being here.
         return;

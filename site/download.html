@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Download I-IDE</title>
+<title>Download I: the code editor for teams and their AIs</title>
+<meta name="description" content="Download I for Mac, Windows and Linux. Free to start: sign in once, then work alone or with your team and everyone's AI in one live session.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <style>{{CSS}}</style>
 </head>
@@ -11,23 +12,22 @@
 <div class="wrap">
   {{NAV}}
   <main class="stack" style="padding-block:40px 72px;max-width:44em">
-    <h1>Download I-IDE</h1>
-    <p class="lede">I-IDE isn't publicly available yet. Join the waitlist and we'll email you when a build is ready for your team.</p>
+    <h1>Download I</h1>
+    <p class="lede">{{LEDE}}</p>
     <div class="platforms">
-      <div class="platform"><b>macOS</b><span class="muted">Tester builds</span></div>
-      <div class="platform"><b>Linux</b><span class="muted">Tester builds</span></div>
-      <div class="platform"><b>Windows</b><span class="muted">Tester builds</span></div>
+{{PLATFORMS}}
     </div>
+{{FIRST_OPEN}}
     <form id="waitlist">
-      <label for="waitlist-email">Work email</label>
+      <label for="waitlist-email">{{WAITLIST_LABEL}}</label>
       <div class="row">
         <input id="waitlist-email" type="email" autocomplete="email" required placeholder="you@company.com">
         <button class="button" type="submit">Join the waitlist</button>
       </div>
-      <p class="note" id="waitlist-note" role="status">We'll only use this to contact you about early access.</p>
+      <p class="note" id="waitlist-note" role="status">We'll only use this to write to you about I.</p>
     </form>
   </main>
-  <footer>I-IDE is in private development.</footer>
+  <footer>{{FOOTER}}</footer>
 </div>
 <script>
 document.getElementById("waitlist").addEventListener("submit", async function (event) {
@@ -41,7 +41,7 @@ document.getElementById("waitlist").addEventListener("submit", async function (e
       body: JSON.stringify({ email: document.getElementById("waitlist-email").value })
     });
     if (!response.ok) throw new Error();
-    note.textContent = "You're on the list. We'll email you when a build is ready.";
+    note.textContent = "You're on the list. We'll write when there is news.";
     event.target.reset();
   } catch (_) {
     note.classList.add("error");

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>I: numbers</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>{{CSS}}
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+th, td { text-align: right; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--muted); font-weight: 500; }
+.scroll { overflow-x: auto; }
+h2 { margin-top: 40px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  {{NAV}}
+  <main class="stack" style="padding-block:40px 72px">
+    <h1>Numbers</h1>
+    <form id="key-form">
+      <label for="key">Owner's key</label>
+      <div class="row">
+        <input id="key" type="password" autocomplete="off" required>
+        <button class="button" type="submit">Show</button>
+      </div>
+      <p class="note" id="key-note" role="status">The key is the one set on the server as NUMBERS_KEY. It stays in this tab only.</p>
+    </form>
+    <div id="numbers" hidden></div>
+  </main>
+</div>
+<script>
+var WORDS = {
+  active_people: "People who used I", new_accounts: "New accounts", people_in_sessions: "People in a session",
+  sessions_used: "Sessions used", sessions_with_two_or_more_people: "Sessions with 2 or more people",
+  hours_in_sessions: "Hours in sessions", connections_carried: "Connections the server carried",
+  hours_solo: "Hours working alone", downloads: "Downloads", website_visitors: "Website visitors",
+  website_page_views: "Website pages viewed"
+};
+function cell(tag, text) { var c = document.createElement(tag); c.textContent = text; return c; }
+function table(head, rows) {
+  var wrap = document.createElement("div"); wrap.className = "scroll";
+  var t = document.createElement("table"), top = document.createElement("tr");
+  head.forEach(function (h) { top.appendChild(cell("th", h)); }); t.appendChild(top);
+  rows.forEach(function (r) { var tr = document.createElement("tr"); r.forEach(function (v) { tr.appendChild(cell("td", v)); }); t.appendChild(tr); });
+  wrap.appendChild(t); return wrap;
+}
+function section(into, title, node) { into.appendChild(cell("h2", title)); into.appendChild(node); }
+function list(rows, a, b) { return rows.map(function (r) { return [r[a], r[b]]; }); }
+function show(n) {
+  var out = document.getElementById("numbers"); out.textContent = ""; out.hidden = false;
+  out.appendChild(cell("p", "As of " + n.as_of + ". Days are counted in UTC."));
+  section(out, "Now", table(["", ""], [["Accounts", n.accounts], ["In a session right now", n.in_a_session_right_now], ["Sessions ever started", n.sessions_ever], ["On the waitlist", n.waitlist]]));
+  var w = n.windows;
+  section(out, "Use", table(["", "Today", "Last 7 days", "Last 30 days"], Object.keys(WORDS).map(function (k) {
+    return [WORDS[k], w.today[k], w.last_7_days[k], w.last_30_days[k]];
+  })));
+  section(out, "Coming back", table(["", ""], [["Used I the week before this one", n.came_back.active_the_week_before], ["Of them, used it again this week", n.came_back.of_them_active_this_week]]));
+  section(out, "Day by day", table(["Day", "New accounts", "People who used I", "People in a session", "Hours in sessions", "Downloads", "Website visitors"],
+    n.by_day.map(function (d) { return [d.day, d.new_accounts, d.active_people, d.people_in_sessions, d.hours_in_sessions, d.downloads, d.website_visitors]; })));
+  section(out, "Where the server carried connections", table(["Server region", "Connections"], list(n.connections_by_server_region, "region", "connections")));
+  section(out, "Downloads by platform", table(["Platform", "Downloads"], list(n.downloads_by_platform, "platform", "downloads")));
+  section(out, "App versions in use, last 30 days", table(["Version", "People"], list(n.app_versions_last_30_days, "version", "people")));
+  section(out, "Where website visitors came from, last 30 days", table(["Site", "Visits"], list(n.visitors_came_from_last_30_days, "site", "visits")));
+  section(out, "Website pages, last 30 days", table(["Page", "Views"], list(n.pages_last_30_days, "page", "views")));
+}
+document.getElementById("key-form").addEventListener("submit", async function (event) {
+  event.preventDefault();
+  var note = document.getElementById("key-note"); note.classList.remove("error");
+  try {
+    var response = await fetch("/admin/numbers", { headers: { authorization: "Bearer " + document.getElementById("key").value } });
+    if (response.status === 404) throw new Error("No key is set on the server yet: add NUMBERS_KEY there first.");
+    if (!response.ok) throw new Error("That key isn't right.");
+    show(await response.json()); note.textContent = "";
+  } catch (error) { note.classList.add("error"); note.textContent = error.message || "That didn't work."; }
+});
+</script>
+</body>
+</html>

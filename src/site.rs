@@ -21,6 +21,7 @@ const NAV: &str = include_str!("../site/nav.html");
 const SIM: &str = include_str!("../site/claim-sim.js");
 const HOME: &str = include_str!("../site/index.html");
 const DOWNLOAD: &str = include_str!("../site/download.html");
+const NUMBERS: &str = include_str!("../site/numbers.html");
 const DOCS: &str = include_str!("../site/docs.html");
 const SIGNIN: &str = include_str!("../site/signin.html");
 const PHONE: &str = include_str!("../site/phone.html");
@@ -87,11 +88,76 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
 const PUBLIC_SITE: &str = "https://i-ide.dev";
 
 fn indexable(template: &str, path: &str) -> Response {
-    let canonical = format!("<link rel=\"canonical\" href=\"{PUBLIC_SITE}{path}\">\n</head>");
-    html(&template.replacen("</head>", &canonical, 1))
+    let mut head = format!("<link rel=\"canonical\" href=\"{PUBLIC_SITE}{path}\">\n");
+    // Google Search Console asks for this on the front page, to show the
+    // site is the owner's.
+    if path == "/"
+        && let Some(proof) = std::env::var("GOOGLE_SITE_VERIFICATION").ok().filter(|proof| !proof.is_empty() && proof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    {
+        head.push_str(&format!("<meta name=\"google-site-verification\" content=\"{proof}\">\n"));
+    }
+    head.push_str("</head>");
+    html(&template.replacen("</head>", &head, 1))
+}
+
+/// The download page. A platform whose installer is on offer gets a button;
+/// with none on offer yet, the page is the waitlist it was before.
+fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
+    let platforms = [("mac", "macOS", "Apple silicon"), ("windows", "Windows", "64-bit"), ("linux", "Linux", "x86_64")];
+    let offered: Vec<bool> = platforms.iter().map(|(key, ..)| installer(key).is_some()).collect();
+    let any = offered.iter().any(|offered| *offered);
+    let rows: String = platforms
+        .iter()
+        .zip(&offered)
+        .map(|((key, name, kind), offered)| {
+            let action = match (*offered, any) {
+                (true, _) => format!("<a class=\"button\" href=\"/download/{key}\">Download</a>"),
+                (false, true) => "<span class=\"muted\">Coming soon</span>".to_string(),
+                (false, false) => "<span class=\"muted\">Tester builds</span>".to_string(),
+            };
+            format!("      <div class=\"platform\"><span><b>{name}</b> <span class=\"muted\">{kind}</span></span>{action}</div>\n")
+        })
+        .collect();
+    let first_open = if offered[0] {
+        "    <h2>The first time you open it on a Mac</h2>\n\
+         \x20   <ol>\n\
+         \x20     <li>Open the file you downloaded and drag <b>I</b> into <b>Applications</b>.</li>\n\
+         \x20     <li>Open <b>I</b>. macOS says it can't check the app. Choose <b>Done</b>.</li>\n\
+         \x20     <li>Open <b>System Settings</b>, then <b>Privacy &amp; Security</b>. Near the bottom, next to I, choose <b>Open Anyway</b>.</li>\n\
+         \x20   </ol>\n\
+         \x20   <p class=\"muted\">You do this once. I isn't registered with Apple yet, so macOS asks before it opens the first time.</p>\n\
+         \x20   <h2>Then</h2>\n\
+         \x20   <p>Sign in once with GitHub, Google or your email. After that you can work alone, or start a session and invite your team.</p>\n\
+         \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>"
+    } else {
+        ""
+    };
+    let (lede, label, footer) = if any {
+        (
+            "Free to download. Sign in once when it opens, then work alone or with your team and everyone's AI in one live session.",
+            "Not your platform yet, or want news? Leave your email",
+            "I is new: tell us what breaks.",
+        )
+    } else {
+        (
+            "I-IDE isn't publicly available yet. Join the waitlist and we'll email you when a build is ready for your team.",
+            "Work email",
+            "I-IDE is in private development.",
+        )
+    };
+    DOWNLOAD
+        .replace("{{LEDE}}", lede)
+        .replace("{{PLATFORMS}}", rows.trim_end())
+        .replace("{{FIRST_OPEN}}", first_open)
+        .replace("{{WAITLIST_LABEL}}", label)
+        .replace("{{FOOTER}}", footer)
 }
 
 fn html(template: &str) -> Response {
+    // Once an installer is on offer, every "Join the waitlist" button is a
+    // way to it.
+    let open = ["mac", "windows", "linux"].iter().any(|platform| crate::usage::installer(platform).is_some());
+    let template = if open { std::borrow::Cow::Owned(template.replace("{{NAV}}", NAV).replace("Join the waitlist <span", "Download <span")) } else { std::borrow::Cow::Borrowed(template) };
     let body = template
         .replace("{{CSS}}", CSS)
         .replace("{{NAV}}", NAV)
@@ -112,7 +178,9 @@ fn html(template: &str) -> Response {
 pub fn page(path: &str) -> Response {
     match path.trim_end_matches('/') {
         "" => indexable(HOME, "/"),
-        "/download" => indexable(DOWNLOAD, "/download"),
+        "/download" => indexable(&download_page(crate::usage::installer), "/download"),
+        // The owner's numbers: the page is plain, the numbers need the key.
+        "/numbers" => html(NUMBERS),
         // A session on a phone: reached by a link from the app.
         "/phone" => html(PHONE),
         "/logo.png" | "/favicon.ico" => (
