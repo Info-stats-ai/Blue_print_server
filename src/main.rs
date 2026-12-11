@@ -202,6 +202,8 @@ async fn main() {
         .route("/auth/{provider}", get(oauth::start))
         .route("/auth/{provider}/callback", get(oauth::callback))
         .route("/auth/exchange", post(oauth::exchange))
+        // Who a new account is, asked once between the provider and the app.
+        .route("/auth/profile", get(oauth::profile_page).post(oauth::save_profile))
         .route("/waitlist", post(site::join_waitlist))
         // What people tell us; limited like sign-in, since anyone can post.
         .route("/feedback/send", post(usage::feedback))
@@ -216,6 +218,7 @@ async fn main() {
         .route("/join/{id}", get(github::join_page))
         .route("/j/{code}", get(handlers::short_join_page))
         .route("/auth/signin", get(site::signin))
+        .route("/auth/done", get(site::signed_in))
         // An installer: counted, then fetched from where it is kept.
         .route("/download/{platform}", get(usage::download))
         // The owner's numbers, for whoever holds the owner's key.

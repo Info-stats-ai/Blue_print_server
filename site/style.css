@@ -376,3 +376,27 @@ footer { border-top: 1px solid var(--line); padding-block: 24px 40px; font-size:
   .metrics.three .metric:nth-child(n+2) { border-top: 1px solid var(--line); }
 }
 @media (max-width: 560px) { .points.two { grid-template-columns: minmax(0, 1fr); } }
+
+/* Sign-in, profile and signed-in pages: one card in the middle, nothing else. */
+.auth { min-height: 100vh; min-height: 100dvh; display: grid; align-content: center; justify-items: center; gap: 24px; padding: 32px 16px 72px; }
+.auth-brand { display: inline-flex; color: var(--fg); }
+.auth-brand .logo { width: 44px; height: 44px; }
+.auth-card { width: 100%; max-width: 400px; display: grid; gap: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 32px 28px; }
+.auth-card h1 { font-size: 1.625rem; line-height: 1.2; letter-spacing: -.01em; text-align: center; }
+.auth-card .sub { color: var(--muted); text-align: center; font-size: .9375rem; }
+.auth-card .sub.small, .auth-card .who { font-size: .8125rem; }
+.auth-card .who { color: var(--muted); text-align: center; overflow-wrap: anywhere; }
+.auth-card .providers { gap: 10px; margin-top: 4px; }
+.auth-card .provider { display: flex; align-items: center; justify-content: center; gap: 10px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); font-weight: 500; font-size: .9375rem; padding: 12px 14px; border-radius: 8px; }
+.auth-card .provider:hover { border-color: #ffffff47; background: #ffffff0a; }
+.auth-card .provider svg { flex: none; }
+.auth-card form { gap: 14px; }
+.auth-card .field { display: grid; gap: 6px; }
+.auth-card label { font-size: .875rem; }
+.auth-card label span { color: var(--muted); font-weight: 400; }
+.auth-card input { width: 100%; background: var(--bg); border-radius: 8px; padding: 11px 12px; font-size: .9375rem; }
+.auth-card input::placeholder { color: #8e959c99; }
+.auth-card .button { justify-self: stretch; text-align: center; border-radius: 8px; padding: 13px; font-size: .9375rem; }
+.auth-card .note { text-align: center; min-height: 0; }
+.auth-check { justify-self: center; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: #5eead41f; color: var(--accent); }
+.auth-fine { max-width: 400px; text-align: center; font-size: .8125rem; color: var(--muted); }

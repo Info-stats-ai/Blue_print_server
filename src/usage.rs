@@ -227,8 +227,8 @@ const OWNER_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(30 
 /// What happened since `since`, as the email to the owner says it; nothing
 /// when nothing did.
 async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Result<Option<(String, String)>, sqlx::Error> {
-    let accounts: Vec<(String, String)> = sqlx::query_as(&format!(
-        "SELECT email, signed_in_with FROM users WHERE {PEOPLE} AND julianday(created_at) > julianday(?) ORDER BY created_at LIMIT 50"
+    let accounts: Vec<(String, String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT email, signed_in_with, name, company, phone FROM users WHERE {PEOPLE} AND julianday(created_at) > julianday(?) ORDER BY created_at LIMIT 50"
     ))
     .bind(since)
     .fetch_all(pool)
@@ -256,8 +256,14 @@ async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Resu
     if !accounts.is_empty() {
         headline.push(counted(accounts.len(), "new account", "new accounts"));
         text.push_str("New accounts:\n");
-        for (email, how) in &accounts {
-            text.push_str(&format!("- {email}{}\n", if how.is_empty() { String::new() } else { format!(" (signed in with {how})") }));
+        for (email, how, name, company, phone) in &accounts {
+            // Who they said they are, when they have said: name, company, phone.
+            let who = [name.as_str(), company.as_str(), phone.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
+            text.push_str(&format!(
+                "- {}{email}{}\n",
+                if who.is_empty() { String::new() } else { format!("{who}: ") },
+                if how.is_empty() { String::new() } else { format!(" (signed in with {how})") }
+            ));
         }
         text.push('\n');
     }

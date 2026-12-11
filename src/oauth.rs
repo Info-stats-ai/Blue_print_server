@@ -82,6 +82,9 @@ const STATE_TTL: Duration = Duration::from_secs(300);
 // so a leaked/logged code (server access logs, a proxy, browser history on
 // the *provider's* side) stops being worth anything almost immediately.
 const EXCHANGE_TTL: Duration = Duration::from_secs(60);
+/// How long a new account has to fill in its profile before the sign-in is
+/// dropped: as long as the app waits for the browser.
+const PROFILE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Provider {
@@ -219,6 +222,21 @@ struct PendingExchange {
 #[derive(Clone, Default)]
 pub struct ExchangeState {
     pending: Arc<RwLock<HashMap<String, PendingExchange>>>,
+    // Sign-ins that stopped at the profile page: the account is real and
+    // its token made, but the app hears nothing until the form is sent.
+    profiles: Arc<RwLock<HashMap<String, PendingProfile>>>,
+}
+
+/// A finished sign-in waiting on the profile page.
+#[derive(Clone)]
+struct PendingProfile {
+    user_id: String,
+    token: String,
+    redirect_port: u16,
+    public_key: Option<String>,
+    email: String,
+    name: String,
+    created_at: Instant,
 }
 
 impl ExchangeState {
@@ -248,6 +266,27 @@ impl ExchangeState {
             return None;
         }
         Some((entry.user_id, entry.token))
+    }
+
+    /// Parks a sign-in at the profile page and returns the ticket its form
+    /// carries.
+    async fn hold_for_profile(&self, profile: PendingProfile) -> String {
+        let mut profiles = self.profiles.write().await;
+        profiles.retain(|_, entry| entry.created_at.elapsed() < PROFILE_TTL);
+        let ticket = random_token();
+        profiles.insert(ticket.clone(), profile);
+        ticket
+    }
+
+    /// The sign-in a ticket stands for, left in place: the form may come
+    /// back with a mistake to fix.
+    async fn waiting_for_profile(&self, ticket: &str) -> Option<PendingProfile> {
+        let profiles = self.profiles.read().await;
+        profiles.get(ticket).filter(|entry| entry.created_at.elapsed() < PROFILE_TTL).cloned()
+    }
+
+    async fn profile_done(&self, ticket: &str) {
+        self.profiles.write().await.remove(ticket);
     }
 }
 
@@ -343,8 +382,8 @@ pub async fn callback(
     };
 
     let result = complete_login(&state, provider, query).await;
-    let (user_id, token) = match result {
-        Ok(pair) => pair,
+    let login = match result {
+        Ok(login) => login,
         Err(error) => {
             return Ok(Redirect::to(&format!(
                 "http://localhost:{redirect_port}/?error={}",
@@ -353,13 +392,37 @@ pub async fn callback(
         }
     };
 
+    // An account with no name yet is new to us: ask who they are before the
+    // app hears back. One that answered before goes straight through.
+    let known: Option<(String,)> = sqlx::query_as("SELECT name FROM users WHERE id = ?").bind(&login.user_id).fetch_optional(&state.pool).await.unwrap_or(None);
+    if known.is_none_or(|(name,)| name.trim().is_empty()) {
+        let ticket = state
+            .exchange
+            .hold_for_profile(PendingProfile {
+                user_id: login.user_id,
+                token: login.token,
+                redirect_port,
+                public_key,
+                email: login.email,
+                name: login.name.unwrap_or_default(),
+                created_at: Instant::now(),
+            })
+            .await;
+        return Ok(Redirect::to(&format!("/auth/profile?ticket={ticket}")));
+    }
+    Ok(Redirect::to(&back_to_the_app(&state, redirect_port, public_key, login.user_id, login.token).await))
+}
+
+/// The address on the person's own computer that hands the sign-in to the
+/// app, or tells it what went wrong.
+async fn back_to_the_app(state: &AppState, redirect_port: u16, public_key: Option<String>, user_id: String, token: String) -> String {
     let Some(public_key_str) = public_key else {
         // Caller never asked for encryption — old direct-token redirect.
-        return Ok(Redirect::to(&format!(
+        return format!(
             "http://localhost:{redirect_port}/?token={}&user_id={}",
             urlencoding::encode(&token),
             urlencoding::encode(&user_id),
-        )));
+        );
     };
 
     // New, secure path: mint a short-lived single-use code for this
@@ -371,26 +434,85 @@ pub async fn callback(
     let public_key = match PublicKey::try_from(public_key_str) {
         Ok(key) => key,
         Err(error) => {
-            return Ok(Redirect::to(&format!(
+            return format!(
                 "http://localhost:{redirect_port}/?error={}",
                 urlencoding::encode(&format!("invalid public_key: {error}"))
-            )));
+            );
         }
     };
     let code = state.exchange.issue(user_id, token).await;
-    let encrypted_code = match public_key.encrypt_string(&code, EncryptionFormat::V1) {
-        Ok(encrypted) => encrypted,
-        Err(error) => {
-            return Ok(Redirect::to(&format!(
-                "http://localhost:{redirect_port}/?error={}",
-                urlencoding::encode(&format!("failed to encrypt exchange code: {error}"))
-            )));
-        }
+    match public_key.encrypt_string(&code, EncryptionFormat::V1) {
+        Ok(encrypted) => format!("http://localhost:{redirect_port}/?encrypted_code={}", urlencoding::encode(&encrypted)),
+        Err(error) => format!(
+            "http://localhost:{redirect_port}/?error={}",
+            urlencoding::encode(&format!("failed to encrypt exchange code: {error}"))
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProfileQuery {
+    pub ticket: String,
+}
+
+/// `GET /auth/profile?ticket=...`: the form a new account fills in between
+/// choosing GitHub or Google and landing back in the app.
+pub async fn profile_page(State(state): State<AppState>, Query(query): Query<ProfileQuery>) -> axum::response::Response {
+    match state.exchange.waiting_for_profile(&query.ticket).await {
+        Some(waiting) => crate::site::profile_page(&query.ticket, &waiting.email, &waiting.name, "", "", ""),
+        None => crate::site::signin_expired_page(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProfileForm {
+    pub ticket: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub company: String,
+}
+
+/// A phone number as typed, kept if it could be one: digits with the usual
+/// punctuation, seven to fifteen digits in all. Empty is fine, it's optional.
+fn phone_as_given(phone: &str) -> Result<String, ()> {
+    let phone = phone.trim();
+    if phone.is_empty() {
+        return Ok(String::new());
+    }
+    let digits = phone.chars().filter(char::is_ascii_digit).count();
+    let plain = phone.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.'));
+    if plain && (7..=15).contains(&digits) && phone.len() <= 24 { Ok(phone.to_string()) } else { Err(()) }
+}
+
+fn one_line(text: &str, most: usize) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
+}
+
+/// `POST /auth/profile`: saves who the new account is, then sends the
+/// browser on to the app as the callback would have.
+pub async fn save_profile(State(state): State<AppState>, axum::Form(form): axum::Form<ProfileForm>) -> axum::response::Response {
+    let Some(waiting) = state.exchange.waiting_for_profile(&form.ticket).await else {
+        return crate::site::signin_expired_page();
     };
-    Ok(Redirect::to(&format!(
-        "http://localhost:{redirect_port}/?encrypted_code={}",
-        urlencoding::encode(&encrypted_code),
-    )))
+    let name = one_line(&form.name, 80);
+    let company = one_line(&form.company, 80);
+    let again = |problem: &str| crate::site::profile_page(&form.ticket, &waiting.email, &name, form.phone.trim(), &company, problem);
+    if name.is_empty() {
+        return again("Please add your name.");
+    }
+    let Ok(phone) = phone_as_given(&form.phone) else {
+        return again("That phone number doesn't look right. Use digits, like +1 555 010 0100, or leave it empty.");
+    };
+    if let Err(error) = sqlx::query("UPDATE users SET name = ?, phone = ?, company = ? WHERE id = ?").bind(&name).bind(&phone).bind(&company).bind(&waiting.user_id).execute(&state.pool).await {
+        eprintln!("profile: couldn't save: {error}");
+        return again("We couldn't save that just now. Please try again.");
+    }
+    state.exchange.profile_done(&form.ticket).await;
+    let onward = back_to_the_app(&state, waiting.redirect_port, waiting.public_key, waiting.user_id, waiting.token).await;
+    crate::site::signed_in_page(Some(&onward))
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,30 +537,42 @@ pub async fn exchange(
     Ok(Json(AuthResponse { token, user_id }))
 }
 
+/// A sign-in that worked: the account, its token, and what the provider
+/// says about the person.
+struct Login {
+    user_id: String,
+    token: String,
+    email: String,
+    name: Option<String>,
+}
+
 async fn complete_login(
     state: &AppState,
     provider: Provider,
     query: CallbackQuery,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<Login> {
     if let Some(error) = query.error {
         anyhow::bail!("{provider:?} declined: {error}");
     }
     let code = query
         .code
         .ok_or_else(|| anyhow::anyhow!("missing authorization code"))?;
-    let email = fetch_verified_email(&state.http_client, provider, &code).await?;
+    let (email, name) = fetch_verified_email(&state.http_client, provider, &code).await?;
     let user_id = find_or_create_user(state, &email).await?;
     crate::usage::signed_in_with(&state.pool, &user_id, if provider == Provider::Github { "github" } else { "google" }).await;
     let token =
         create_jwt(&user_id, &state.jwt_secret).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    Ok((user_id, token))
+    Ok(Login { user_id, token, email, name })
 }
 
 /// Exchanges `code` for an access token, then calls the provider's own
 /// userinfo endpoint with it to get a verified email — never trusts an
 /// unverified or client-supplied email, since the whole point of OAuth here
 /// is that the *provider* vouches for the identity.
-async fn fetch_verified_email(client: &reqwest::Client, provider: Provider, code: &str) -> anyhow::Result<String> {
+///
+/// Also returns the name the provider has for the person, when it has one:
+/// only a suggestion for the profile form, never an identity.
+async fn fetch_verified_email(client: &reqwest::Client, provider: Provider, code: &str) -> anyhow::Result<(String, Option<String>)> {
     let client_id = require_client_id(provider)?;
     let client_secret = require_client_secret(provider)?;
     let redirect_uri = callback_url(provider)?;
@@ -464,7 +598,10 @@ async fn fetch_verified_email(client: &reqwest::Client, provider: Provider, code
         .ok_or_else(|| anyhow::anyhow!("token exchange response had no access_token"))?;
 
     match provider {
-        Provider::Github => fetch_github_email(client, access_token).await,
+        Provider::Github => {
+            let email = fetch_github_email(client, access_token).await?;
+            Ok((email, fetch_github_name(client, access_token).await))
+        }
         Provider::Google => fetch_google_email(client, access_token).await,
     }
 }
@@ -502,14 +639,32 @@ async fn fetch_github_email(
         .ok_or_else(|| anyhow::anyhow!("GitHub account has no verified primary email"))
 }
 
+/// The name on the GitHub profile, if the person set one. A failure here
+/// only means an empty box on the profile form.
+async fn fetch_github_name(client: &reqwest::Client, access_token: &str) -> Option<String> {
+    let user: Value = client
+        .get("https://api.github.com/user")
+        .header("authorization", format!("Bearer {access_token}"))
+        .header("user-agent", "i-ide-blueprint-server")
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    user.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()).map(str::to_string)
+}
+
 async fn fetch_google_email(
     client: &reqwest::Client,
     access_token: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, Option<String>)> {
     #[derive(Deserialize)]
     struct GoogleUserInfo {
         email: String,
         email_verified: bool,
+        name: Option<String>,
     }
 
     let info: GoogleUserInfo = client
@@ -524,7 +679,7 @@ async fn fetch_google_email(
     if !info.email_verified {
         anyhow::bail!("Google account email is not verified");
     }
-    Ok(info.email)
+    Ok((info.email, info.name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty())))
 }
 
 /// Looks up a user by email, creating one if this is their first OAuth
@@ -557,6 +712,85 @@ async fn find_or_create_user(state: &AppState, email: &str) -> anyhow::Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_number_is_optional_but_must_look_like_one() {
+        assert_eq!(phone_as_given("  "), Ok(String::new()));
+        assert_eq!(phone_as_given(" +1 (555) 010-0100 "), Ok("+1 (555) 010-0100".to_string()));
+        assert_eq!(phone_as_given("5550100"), Ok("5550100".to_string()));
+        assert!(phone_as_given("12345").is_err(), "too short");
+        assert!(phone_as_given("call me").is_err());
+        assert!(phone_as_given("+1 555 010 0100 ext. 12345678").is_err(), "too long");
+        assert_eq!(one_line("  Ada \n  Lovelace ", 80), "Ada Lovelace");
+        assert_eq!(one_line("abcdef", 3), "abc");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_waits_at_the_profile_page_until_it_is_done() {
+        let state = ExchangeState::new();
+        let ticket = state
+            .hold_for_profile(PendingProfile {
+                user_id: "u1".into(),
+                token: "t".into(),
+                redirect_port: 4242,
+                public_key: None,
+                email: "a@b.co".into(),
+                name: "Ada".into(),
+                created_at: Instant::now(),
+            })
+            .await;
+        // The form can come back more than once before it is right.
+        assert_eq!(state.waiting_for_profile(&ticket).await.map(|waiting| waiting.email), Some("a@b.co".to_string()));
+        assert!(state.waiting_for_profile(&ticket).await.is_some());
+        assert!(state.waiting_for_profile("someone-elses").await.is_none());
+        state.profile_done(&ticket).await;
+        assert!(state.waiting_for_profile(&ticket).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_account_tells_us_who_it_is_then_reaches_the_app() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let state = crate::test_state(pool.clone());
+        let user_id = find_or_create_user(&state, "ada@example.com").await.unwrap();
+        let ticket = state
+            .exchange
+            .hold_for_profile(PendingProfile {
+                user_id: user_id.clone(),
+                token: "the-token".into(),
+                redirect_port: 4242,
+                public_key: None,
+                email: "ada@example.com".into(),
+                name: String::new(),
+                created_at: Instant::now(),
+            })
+            .await;
+        let send = |name: &str, phone: &str| {
+            save_profile(State(state.clone()), axum::Form(ProfileForm { ticket: ticket.clone(), name: name.into(), phone: phone.into(), company: " Analytical  Engines ".into() }))
+        };
+        let page = |response: axum::response::Response| async move { String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+
+        // A mistake brings the form back with what was typed, and the app
+        // has heard nothing yet.
+        let again = page(send("Ada Lovelace", "not a number").await).await;
+        assert!(again.contains("look right") && again.contains("value=\"Ada Lovelace\"") && !again.contains("localhost:4242"));
+        let nameless = page(send("   ", "").await).await;
+        assert!(nameless.contains("Please add your name."));
+        let saved: (String,) = sqlx::query_as("SELECT name FROM users WHERE id = ?").bind(&user_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved.0, "");
+
+        // Right this time: saved, and the browser goes on to the app.
+        let done = page(send(" Ada  Lovelace ", "+44 20 7946 0958").await).await;
+        assert!(done.contains("url=http://localhost:4242/?token=the-token&amp;user_id="));
+        let saved: (String, String, String) = sqlx::query_as("SELECT name, phone, company FROM users WHERE id = ?").bind(&user_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved, ("Ada Lovelace".to_string(), "+44 20 7946 0958".to_string(), "Analytical Engines".to_string()));
+
+        // The ticket is spent: sending the form again reaches nobody.
+        let late = page(send("Someone Else", "").await).await;
+        assert!(late.contains("ran out"));
+        let saved: (String,) = sqlx::query_as("SELECT name FROM users WHERE id = ?").bind(&user_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved.0, "Ada Lovelace");
+    }
 
     #[test]
     fn parses_known_providers_only() {

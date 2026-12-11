@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Your profile: I</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>{{CSS}}</style>
+</head>
+<body>
+<main class="auth">
+  <a class="auth-brand" href="/" aria-label="I, home">{{LOGO}}</a>
+  <div class="auth-card">
+    <h1>One last step</h1>
+    <p class="sub">Tell us who you are, then you're back in the app.</p>
+    <p class="who">Signed in as {{EMAIL}}</p>
+    <form method="post" action="/auth/profile">
+      <input type="hidden" name="ticket" value="{{TICKET}}">
+      <div class="field">
+        <label for="name">Full name</label>
+        <input id="name" name="name" type="text" required maxlength="80" autocomplete="name" value="{{NAME}}"{{NAME_FOCUS}}>
+      </div>
+      <div class="field">
+        <label for="phone">Phone number <span>(optional)</span></label>
+        <input id="phone" name="phone" type="tel" maxlength="24" autocomplete="tel" inputmode="tel" placeholder="+1 555 010 0100" value="{{PHONE}}">
+      </div>
+      <div class="field">
+        <label for="company">Company or team <span>(optional)</span></label>
+        <input id="company" name="company" type="text" maxlength="80" autocomplete="organization" value="{{COMPANY}}">
+      </div>
+      <p class="note error" role="alert"{{PROBLEM_HIDDEN}}>{{PROBLEM}}</p>
+      <button class="button" type="submit">Continue to I</button>
+    </form>
+  </div>
+  <p class="auth-fine">We use these only to know who is building with I and to reach you about your account. We never sell them. <a href="/docs/security">How we handle your code and data</a></p>
+</main>
+</body>
+</html>

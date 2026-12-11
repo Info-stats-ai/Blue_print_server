@@ -29,6 +29,8 @@ const INSTALL_SH: &str = include_str!("../site/install.sh");
 const INSTALL_PS1: &str = include_str!("../site/install.ps1");
 const DOCS: &str = include_str!("../site/docs.html");
 const SIGNIN: &str = include_str!("../site/signin.html");
+const PROFILE: &str = include_str!("../site/profile.html");
+const SIGNED_IN: &str = include_str!("../site/signed-in.html");
 const PHONE: &str = include_str!("../site/phone.html");
 
 const DOC_PAGES: &[(&str, &str)] = &[
@@ -274,14 +276,43 @@ pub fn join_page(code: &str, installer: impl Fn(&str) -> Option<String>) -> Resp
     html(&JOIN.replace("{{LINK}}", &format!("i-ide://i-mode/join/{code}")).replace("{{CODE}}", code).replace("{{NEW}}", new.trim_end()))
 }
 
+/// What the button at the top right says once an installer is on offer:
+/// the system by name while there is only one, so nobody on another system
+/// is promised something that isn't there.
+fn download_label(installer: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let offered: Vec<&str> = ["mac", "windows", "linux"].into_iter().filter(|platform| installer(platform).is_some()).collect();
+    match offered.as_slice() {
+        [] => None,
+        ["mac"] => Some("Download for macOS"),
+        ["windows"] => Some("Download for Windows"),
+        ["linux"] => Some("Download for Linux"),
+        _ => Some("Download"),
+    }
+}
+
+/// The mark alone, as the menu draws it.
+fn logo() -> &'static str {
+    let start = NAV.find("<svg").unwrap_or(0);
+    let end = NAV.find("</svg>").map_or(start, |end| end + "</svg>".len());
+    &NAV[start..end]
+}
+
+/// Text made safe to sit inside a page or one of its attributes.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
 fn html(template: &str) -> Response {
     // Once an installer is on offer, every "Join the waitlist" button is a
     // way to it.
-    let open = ["mac", "windows", "linux"].iter().any(|platform| crate::usage::installer(platform).is_some());
-    let template = if open { std::borrow::Cow::Owned(template.replace("{{NAV}}", NAV).replace("Join the waitlist <span", "Download <span")) } else { std::borrow::Cow::Borrowed(template) };
+    let template = match download_label(crate::usage::installer) {
+        Some(label) => std::borrow::Cow::Owned(template.replace("{{NAV}}", NAV).replace("Join the waitlist <span", &format!("{label} <span"))),
+        None => std::borrow::Cow::Borrowed(template),
+    };
     let body = template
         .replace("{{CSS}}", CSS)
         .replace("{{NAV}}", NAV)
+        .replace("{{LOGO}}", logo())
         .replace("{{SIM}}", SIM)
         .replacen("</head>", "<link rel=\"icon\" type=\"image/png\" href=\"/logo.png\">\n</head>", 1);
     (
@@ -505,6 +536,64 @@ pub async fn signin(Query(query): Query<SigninQuery>) -> Response {
     )
 }
 
+/// The form a new account fills in after choosing GitHub or Google.
+/// `problem` says what to fix when the form came back.
+pub fn profile_page(ticket: &str, email: &str, name: &str, phone: &str, company: &str, problem: &str) -> Response {
+    html(
+        &PROFILE
+            .replace("{{TICKET}}", &escape(ticket))
+            .replace("{{EMAIL}}", &escape(email))
+            .replace("{{NAME_FOCUS}}", if name.is_empty() { " autofocus" } else { "" })
+            .replace("{{NAME}}", &escape(name))
+            .replace("{{PHONE}}", &escape(phone))
+            .replace("{{COMPANY}}", &escape(company))
+            .replace("{{PROBLEM_HIDDEN}}", if problem.is_empty() { " hidden" } else { "" })
+            .replace("{{PROBLEM}}", &escape(problem)),
+    )
+}
+
+/// The last page of a sign-in. With `onward` it sends the browser to the
+/// app on the person's own computer; without, it only says they're done.
+pub fn signed_in_page(onward: Option<&str>) -> Response {
+    let (refresh, text, action) = match onward {
+        Some(address) => {
+            let address = escape(address);
+            (
+                format!("<meta http-equiv=\"refresh\" content=\"0; url={address}\">\n"),
+                "Taking you back to I\u{2026}",
+                format!("<p class=\"sub small\">Nothing happening? <a href=\"{address}\">Continue</a></p>"),
+            )
+        }
+        None => (String::new(), "You can close this tab and go back to I.", String::new()),
+    };
+    html(
+        &SIGNED_IN
+            .replace("{{REFRESH}}", &refresh)
+            .replace("{{ICON_HIDDEN}}", "")
+            .replace("{{TITLE}}", "You're signed in")
+            .replace("{{TEXT}}", text)
+            .replace("{{ACTION}}", &action),
+    )
+}
+
+/// `GET /auth/done`: where the app can send the browser once it has the
+/// sign-in.
+pub async fn signed_in() -> Response {
+    signed_in_page(None)
+}
+
+/// A profile form that was left too long, or opened twice.
+pub fn signin_expired_page() -> Response {
+    html(
+        &SIGNED_IN
+            .replace("{{REFRESH}}", "")
+            .replace("{{ICON_HIDDEN}}", " hidden")
+            .replace("{{TITLE}}", "That sign-in ran out")
+            .replace("{{TEXT}}", "A sign-in waits ten minutes, to keep your account safe. Go back to I and click Sign in again.")
+            .replace("{{ACTION}}", ""),
+    )
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WaitlistRequest {
     pub email: String,
@@ -683,6 +772,36 @@ mod tests {
         assert_eq!(index.as_array().unwrap().len(), DOC_PAGES.len() + 1);
         assert!(index.to_string().contains("Collision avoided"));
         assert!(!index.to_string().contains("<strong>"));
+    }
+
+    #[test]
+    fn the_top_button_names_the_only_system_on_offer() {
+        let only = |wanted: &'static [&'static str]| move |platform: &str| wanted.contains(&platform).then(|| "https://example.com/i".to_string());
+        assert_eq!(download_label(only(&[])), None);
+        assert_eq!(download_label(only(&["mac"])), Some("Download for macOS"));
+        assert_eq!(download_label(only(&["mac", "linux"])), Some("Download"));
+    }
+
+    #[tokio::test]
+    async fn a_profile_form_keeps_what_was_typed_and_nothing_runs() {
+        let page = body(profile_page("tick\"et", "a@b.co", "Ada <b>", "+1 555", "R&D", "Please add your name.")).await;
+        assert!(page.contains("value=\"tick&quot;et\"") && page.contains("Signed in as a@b.co"));
+        assert!(page.contains("value=\"Ada &lt;b&gt;\"") && page.contains("value=\"R&amp;D\"") && page.contains("value=\"+1 555\""));
+        assert!(page.contains("Please add your name.") && !page.contains("<b>\"") && !page.contains("{{"));
+        // A name the provider gave leaves the cursor alone; an empty one gets it.
+        assert!(!page.contains("autofocus"));
+        assert!(body(profile_page("t", "a@b.co", "", "", "", "")).await.contains(" autofocus"));
+    }
+
+    #[tokio::test]
+    async fn the_last_page_sends_the_browser_back_to_the_app() {
+        let page = body(signed_in_page(Some("http://localhost:4242/?encrypted_code=a%3D&x=1"))).await;
+        assert!(page.contains("<meta http-equiv=\"refresh\" content=\"0; url=http://localhost:4242/?encrypted_code=a%3D&amp;x=1\">"));
+        assert!(page.contains("You're signed in") && !page.contains("{{"));
+        let done = body(signed_in_page(None)).await;
+        assert!(!done.contains("http-equiv") && done.contains("close this tab"));
+        let late = body(signin_expired_page()).await;
+        assert!(late.contains("ran out") && late.contains("auth-check\" aria-hidden=\"true\" hidden"));
     }
 
     #[tokio::test]
