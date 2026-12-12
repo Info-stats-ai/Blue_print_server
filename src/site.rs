@@ -290,6 +290,28 @@ fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Sig
             "    <p class=\"muted\">The line carries your own key, so don't pass it on. I isn't registered with Apple or Microsoft yet: installed this way, it opens without their warning.</p>\n\
              \x20   <h2>Or download the installer</h2>",
         );
+        // Always on show, not only once Download is pressed: I isn't
+        // registered with Apple or Microsoft, so a downloaded installer is
+        // stopped the first time, and people ask how to get past it.
+        if offered[0] || offered[1] {
+            first_open.push_str(
+                "    <h2>If your computer stops it</h2>\n\
+                 \x20   <p>I isn't registered with Apple or Microsoft yet, so an installer you download can be stopped the first time. The one command above gets past this by itself. If you downloaded the file:</p>\n",
+            );
+            if offered[0] {
+                first_open.push_str(&format!(
+                    "    <p><b>Mac</b>: macOS says I can't be opened, or is damaged. Drag <b>I</b> into <b>Applications</b>, open <b>Terminal</b>, paste this and press Return:</p>\n    {}\n\
+                     \x20   <p class=\"muted\">Without Terminal: open I, choose <b>Done</b> on the warning, then go to <b>System Settings &gt; Privacy &amp; Security</b> and choose <b>Open Anyway</b> next to I.</p>\n",
+                    command("xattr -dr com.apple.quarantine /Applications/I.app &amp;&amp; open /Applications/I.app")
+                ));
+            }
+            if offered[1] {
+                first_open.push_str(
+                    "    <p><b>Windows</b>: if your browser says the file isn't commonly downloaded, choose <b>Keep</b> (in Edge: the three dots, <b>Keep</b>, then <b>Keep anyway</b>). If Windows says it protected your PC, choose <b>More info</b>, then <b>Run anyway</b>.</p>\n",
+                );
+            }
+            first_open.push_str("    <p class=\"muted\">You do this once. On a work computer that only runs approved apps, ask whoever manages it.</p>\n");
+        }
         // Shown when Download is pressed: what to do with the file.
         if offered[0] {
             first_open.push_str(&format!(
@@ -889,9 +911,14 @@ mod tests {
         // and help that shows when Download is pressed.
         assert!(mac.contains("curl -fsSL https://i-ide.dev/install.sh | I_KEY=k3y sh") && mac.contains("id=\"after-mac\"") && !mac.contains("install.ps1"));
         assert!(mac.contains("Signed in as ann@example.com") && mac.contains("href=\"/auth/signout\""));
+        // How to get past the Mac's warning is on show without pressing anything.
+        let visible = mac.split("id=\"after-mac\"").next().unwrap();
+        assert!(visible.contains("If your computer stops it") && visible.contains("xattr -dr com.apple.quarantine /Applications/I.app") && visible.contains("Open Anyway"));
+        assert!(!visible.contains("Run anyway"), "no Windows steps while Windows isn't on offer");
         // Windows alone: no Mac steps.
         let windows = download_page(|platform| (platform == "windows").then(|| "https://example.com/I.zip".to_string()), Some(&ann));
         assert!(windows.contains("href=\"/download/windows\"") && !windows.contains("Open Anyway"));
+        assert!(windows.split("id=\"after-windows\"").next().unwrap().contains("<b>More info</b>, then <b>Run anyway</b>"));
         assert!(windows.contains("$env:I_KEY='k3y'; irm https://i-ide.dev/install.ps1 | iex") && !windows.contains("install.sh"));
         // The scripts themselves are served as plain text, and say who the download is for.
         assert!(INSTALL_SH.starts_with("#!/bin/sh") && INSTALL_SH.contains("fetch mac") && INSTALL_SH.contains("fetch linux") && INSTALL_SH.contains("$site/download/$1$ask"));
