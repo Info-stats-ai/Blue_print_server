@@ -129,6 +129,16 @@ fn indexable(template: &str, path: &str) -> Response {
          <meta property=\"og:image:height\" content=\"630\">\n<meta property=\"og:site_name\" content=\"I\">\n\
          <meta name=\"twitter:card\" content=\"summary_large_image\">\n<meta name=\"twitter:image\" content=\"{PUBLIC_SITE}/share.png\">\n"
     ));
+    // What I is, in the form search engines read: an app, its systems, free.
+    if path == "/" || path == "/download" {
+        head.push_str(&format!(
+            "<script type=\"application/ld+json\">{{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"I-IDE\",\
+             \"alternateName\":\"I\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"macOS, Windows, Linux\",\
+             \"description\":\"An AI code editor where a team and everyone's AI work on the same code at the same time.\",\
+             \"url\":\"{PUBLIC_SITE}/\",\"downloadUrl\":\"{PUBLIC_SITE}/download\",\"image\":\"{PUBLIC_SITE}/share.png\",\
+             \"offers\":{{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"}}}}</script>\n"
+        ));
+    }
     head.push_str("</head>");
     html(&template.replacen("</head>", &head, 1))
 }
@@ -939,6 +949,14 @@ mod tests {
         let home = body(page("/")).await;
         assert!(home.contains("<meta property=\"og:image\" content=\"https://i-ide.dev/share.png\">"));
         assert!(home.contains("<meta name=\"twitter:card\" content=\"summary_large_image\">"));
+        // The name people will search for is in the title, and the page says what kind of thing I is.
+        assert!(home.contains("<title>I-IDE: the AI code editor for teams, every AI in sync</title>"));
+        let described: serde_json::Value =
+            serde_json::from_str(home.split("<script type=\"application/ld+json\">").nth(1).unwrap().split("</script>").next().unwrap()).unwrap();
+        assert_eq!(described["name"], "I-IDE");
+        assert_eq!(described["offers"]["price"], "0");
+        assert!(body(page("/download")).await.contains("<title>Download I-IDE: free AI code editor for Mac, Windows and Linux</title>"));
+        assert!(!body(page("/docs")).await.contains("application/ld+json"));
         let picture = page("/share.png");
         assert!(picture.status().is_success());
         assert_eq!(picture.headers()[header::CONTENT_TYPE], "image/png");
