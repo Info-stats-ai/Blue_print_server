@@ -986,7 +986,12 @@ mod tests {
         }
         // The buttons that used to say it lead to the download page.
         let home = body(page("/")).await;
-        assert!(home.matches("href=\"/download\">Download <span").count() >= 3);
+        assert_eq!(home.matches("href=\"/download\">Download <span").count(), 2, "the menu and the top of the page");
+        // The front page says its piece once: the message, the one picture of the app in words, the way in.
+        assert!(home.contains("Build together.") && home.contains("One window for the whole team."));
+        for gone in ["Two ways to work", "Everyone moves at once", "Stop untangling your AIs"] {
+            assert!(!home.contains(gone), "{gone}");
+        }
         assert!(!INSTALL_SH.contains("Leave your email") && !INSTALL_PS1.contains("Leave your email"));
     }
 
