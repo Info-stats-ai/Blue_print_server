@@ -172,17 +172,64 @@ pub fn installer(platform: &str) -> Option<String> {
     set.or_else(|| PUBLISHED[at].load(std::sync::atomic::Ordering::Relaxed).then(|| format!("{RELEASES}/{file}")))
 }
 
+/// The newest release's files, each with GitHub's running count of how
+/// often it was fetched. `None` when GitHub couldn't be asked.
+async fn newest_release_files(client: &reqwest::Client) -> Option<Vec<(String, i64)>> {
+    let answer = client
+        .get("https://api.github.com/repos/Info-stats-ai/i-ide-releases/releases/latest")
+        .header(reqwest::header::USER_AGENT, "i-ide-site")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    if !answer.status().is_success() {
+        return None;
+    }
+    let release = answer.json::<Value>().await.ok()?;
+    Some(
+        release["assets"]
+            .as_array()?
+            .iter()
+            .filter_map(|asset| Some((asset["name"].as_str()?.to_string(), asset["download_count"].as_i64()?)))
+            .collect(),
+    )
+}
+
+/// Adds what GitHub's count for `platform`'s installer grew by since the
+/// last look. The first look only notes where the count stands.
+async fn note_fetches(pool: &SqlitePool, platform: &str, count: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO github_fetches (platform, latest_count) VALUES (?, ?) \
+         ON CONFLICT(platform) DO UPDATE SET \
+           fetched = fetched + CASE WHEN excluded.latest_count >= latest_count THEN excluded.latest_count - latest_count ELSE excluded.latest_count END, \
+           latest_count = excluded.latest_count",
+    )
+    .bind(platform)
+    .bind(count)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Keeps `PUBLISHED` true to the newest release: a platform's download
 /// appears on the site within minutes of its file being published, and
 /// goes away if it is taken down. A look that fails changes nothing.
-pub fn spawn_installer_watch(client: reqwest::Client) {
+///
+/// It asks GitHub for the release's list of files, never for a file itself:
+/// GitHub counts every request for a file as a download, and a look every
+/// five minutes had made up nearly all of that count.
+pub fn spawn_installer_watch(pool: SqlitePool, client: reqwest::Client) {
     tokio::spawn(async move {
         loop {
-            for (at, (_, _, file)) in INSTALLERS.iter().enumerate() {
-                match client.head(format!("{RELEASES}/{file}")).send().await {
-                    Ok(answer) if answer.status().is_success() => PUBLISHED[at].store(true, std::sync::atomic::Ordering::Relaxed),
-                    Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => PUBLISHED[at].store(false, std::sync::atomic::Ordering::Relaxed),
-                    _ => {}
+            if let Some(files) = newest_release_files(&client).await {
+                for (at, (platform, _, file)) in INSTALLERS.iter().enumerate() {
+                    let found = files.iter().find(|(name, _)| name == file);
+                    PUBLISHED[at].store(found.is_some(), std::sync::atomic::Ordering::Relaxed);
+                    if let Some((_, count)) = found
+                        && let Err(error) = note_fetches(&pool, platform, *count).await
+                    {
+                        eprintln!("usage: couldn't note GitHub's count for {platform}: {error}");
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
@@ -219,25 +266,30 @@ pub async fn install_key(pool: &SqlitePool, user_id: &str) -> Option<String> {
 /// Who is asking for an installer, and how: signed in on the site, holding
 /// their own install line, or invited to a live session (they sign in inside
 /// the app, moments later). `None`: nobody we know, so sign-in comes first.
-async fn downloader(state: &AppState, headers: &HeaderMap, query: &DownloadQuery) -> Option<(Option<String>, &'static str)> {
+async fn downloader(state: &AppState, headers: &HeaderMap, query: &DownloadQuery) -> Option<(Option<String>, &'static str, Option<String>)> {
     if let Some(user_id) = crate::site::site_user(headers, &state.jwt_secret) {
-        return Some((Some(user_id), "site"));
+        return Some((Some(user_id), "site", None));
     }
     if let Some(key) = query.key.as_deref().filter(|key| !key.is_empty() && key.len() <= 64 && key.chars().all(|c| c.is_ascii_alphanumeric())) {
         let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM install_keys WHERE key = ?").bind(key).fetch_optional(&state.pool).await.ok().flatten();
         if let Some(user_id) = owner {
-            return Some((Some(user_id), "line"));
+            return Some((Some(user_id), "line", None));
         }
     }
     if let Some(code) = query.join.as_deref().and_then(crate::handlers::normalize_join_code) {
         let live: Option<String> =
             sqlx::query_scalar("SELECT id FROM sessions WHERE join_code = ? AND ended_at IS NULL").bind(&code).fetch_optional(&state.pool).await.ok().flatten();
         if live.is_some() {
-            return Some((None, "invite"));
+            return Some((None, "invite", live));
         }
     }
     None
 }
+
+/// Whose invite a download came through, in words: the session's owner and
+/// its name. Empty when it wasn't an invite. (For a query that joins
+/// `sessions` to `downloads`.)
+const INVITED_BY: &str = "COALESCE((SELECT COALESCE(NULLIF(owner.name, ''), owner.email) FROM users owner WHERE owner.id = sessions.owner_id) || ', session \"' || sessions.name || '\"', '')";
 
 /// What a terminal is told when it asks for an installer without saying who
 /// it is for.
@@ -263,7 +315,7 @@ async fn send_installer(state: &AppState, method: axum::http::Method, headers: &
     let Some(link) = link else {
         return Redirect::temporary("/download").into_response();
     };
-    let Some((user_id, via)) = downloader(state, headers, query).await else {
+    let Some((user_id, via, session_id)) = downloader(state, headers, query).await else {
         // A look at where the link goes (a link preview, a checker) gets the page.
         if method != axum::http::Method::GET {
             return Redirect::temporary("/download").into_response();
@@ -288,7 +340,14 @@ async fn send_installer(state: &AppState, method: axum::http::Method, headers: &
     {
         eprintln!("usage: couldn't count a download: {error}");
     }
-    if let Err(error) = sqlx::query("INSERT INTO downloads (user_id, platform, via) VALUES (?, ?, ?)").bind(&user_id).bind(platform).bind(via).execute(&state.pool).await {
+    if let Err(error) = sqlx::query("INSERT INTO downloads (user_id, platform, via, session_id) VALUES (?, ?, ?, ?)")
+        .bind(&user_id)
+        .bind(platform)
+        .bind(via)
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await
+    {
         eprintln!("usage: couldn't note who downloaded: {error}");
     }
     let counter = match platform {
@@ -325,10 +384,11 @@ async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Resu
     .bind(since)
     .fetch_all(pool)
     .await?;
-    let who: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT COALESCE(users.name, ''), COALESCE(users.email, ''), downloads.platform, downloads.via FROM downloads \
-         LEFT JOIN users ON users.id = downloads.user_id WHERE julianday(downloads.created_at) > julianday(?) ORDER BY downloads.id LIMIT 50",
-    )
+    let who: Vec<(String, String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT COALESCE(users.name, ''), COALESCE(users.email, ''), downloads.platform, downloads.via, {INVITED_BY} FROM downloads \
+         LEFT JOIN users ON users.id = downloads.user_id LEFT JOIN sessions ON sessions.id = downloads.session_id \
+         WHERE julianday(downloads.created_at) > julianday(?) ORDER BY downloads.id LIMIT 50"
+    ))
     .bind(since)
     .fetch_all(pool)
     .await?;
@@ -351,8 +411,9 @@ async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Resu
             "windows" => "Windows",
             _ => "Linux",
         };
-        for (name, email, platform, via) in &who {
+        for (name, email, platform, via, invited_by) in &who {
             match (via.as_str(), email.is_empty()) {
+                ("invite", _) | (_, true) if !invited_by.is_empty() => text.push_str(&format!("- invited by {invited_by}: {}\n", system(platform))),
                 ("invite", _) | (_, true) => text.push_str(&format!("- through a session's invite: {}\n", system(platform))),
                 _ => text.push_str(&format!("- {}{email}: {}\n", if name.is_empty() { String::new() } else { format!("{name}, ") }, system(platform))),
             }
@@ -691,7 +752,87 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     .await?;
 
     // The newest accounts, each with how much it has been used.
-    let people: Vec<(String, String, String, Option<String>, f64, f64, f64, String, String, String, String, String)> = sqlx::query_as(&format!(
+    // What people did in sessions in the last 30 days, from what the server
+    // keeps anyway: who started a session, wrote, shared, saved, or set
+    // their AI to work. One pass over each table, then looked up by person.
+    let recent = "date(created_at) >= date('now', '-29 days')";
+    let did = [
+        ("Started a session", "sessions_started", format!("SELECT owner_id, COUNT(*) FROM sessions WHERE {recent} GROUP BY 1")),
+        ("Joined a session", "sessions_joined", "SELECT user_id, COUNT(DISTINCT session_id) FROM session_stays WHERE date(joined_at) >= date('now', '-29 days') GROUP BY 1".to_string()),
+        ("Sent a message", "messages", format!("SELECT sender, COUNT(*) FROM chat_messages WHERE {recent} GROUP BY 1")),
+        ("Shared files with the team", "files_shared", format!("SELECT user_id, COUNT(*) FROM file_versions WHERE origin = 'share' AND {recent} GROUP BY 1")),
+        ("Saved a change of their own", "own_changes", format!("SELECT user_id, COUNT(*) FROM file_versions WHERE (origin IS NULL OR origin = 'human') AND {recent} GROUP BY 1")),
+        ("Had their AI change a file", "ai_changes", format!("SELECT user_id, COUNT(*) FROM file_versions WHERE origin = 'agent' AND {recent} GROUP BY 1")),
+        ("Set their AI on a task", "ai_runs", "SELECT user_id, COUNT(*) FROM agent_runs WHERE date(started_at) >= date('now', '-29 days') GROUP BY 1".to_string()),
+    ];
+    let real_people: std::collections::HashSet<String> = sqlx::query_scalar(&format!("SELECT id FROM users WHERE {PEOPLE}")).fetch_all(pool).await?.into_iter().collect();
+    let mut did_by_person: std::collections::HashMap<String, serde_json::Map<String, Value>> = std::collections::HashMap::new();
+    let mut what_people_did = Vec::new();
+    for (words, key, sql) in &did {
+        let rows: Vec<(String, i64)> = sqlx::query_as(sql).fetch_all(pool).await?;
+        let rows: Vec<(String, i64)> = rows.into_iter().filter(|(user_id, _)| real_people.contains(user_id)).collect();
+        what_people_did.push(json!({ "what": words, "people": rows.len(), "times": rows.iter().map(|(_, times)| times).sum::<i64>() }));
+        for (user_id, times) in rows {
+            did_by_person.entry(user_id).or_default().insert(key.to_string(), json!(times));
+        }
+    }
+
+    // Downloads, system by system: how many had a name on them, how many
+    // came through a session's invite, and how many GitHub says it served
+    // in all (the rest were fetched by the file's own address, unsigned-in).
+    let named_downloads: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT platform, SUM(user_id IS NOT NULL), SUM(via = 'invite') FROM downloads GROUP BY platform",
+    )
+    .fetch_all(pool)
+    .await?;
+    // GitHub's side, counted since the first look: every fetch of the file,
+    // and how many of those this site sent there. The rest came by the
+    // file's own address.
+    let fetches: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT platform, strftime('%Y-%m-%d %H:%M', since), fetched, \
+           (SELECT COUNT(*) FROM downloads WHERE downloads.platform = github_fetches.platform AND julianday(downloads.created_at) >= julianday(github_fetches.since)) \
+         FROM github_fetches",
+    )
+    .fetch_all(pool)
+    .await?;
+    let downloads_by_system: Vec<Value> = INSTALLERS
+        .iter()
+        .map(|(platform, _, _)| {
+            let (with_a_name, through_invites) = named_downloads.iter().find(|(name, _, _)| name == platform).map(|(_, named, invited)| (*named, *invited)).unwrap_or((0, 0));
+            let mut row = json!({ "system": platform, "with_a_name": with_a_name, "through_an_invite": through_invites });
+            if let Some((_, since, fetched, through_the_site)) = fetches.iter().find(|(name, ..)| name == platform) {
+                row["github_counting_since"] = json!(since);
+                row["fetched_from_github"] = json!(fetched);
+                row["by_the_files_own_address"] = json!((fetched - through_the_site).max(0));
+            }
+            row
+        })
+        .collect();
+    let recent_downloads: Vec<(String, String, String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT strftime('%Y-%m-%d %H:%M', downloads.created_at), COALESCE(users.name, ''), COALESCE(users.email, ''), downloads.platform, downloads.via, {INVITED_BY} \
+         FROM downloads LEFT JOIN users ON users.id = downloads.user_id LEFT JOIN sessions ON sessions.id = downloads.session_id ORDER BY downloads.id DESC LIMIT 100"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let recent_downloads: Vec<Value> = recent_downloads
+        .into_iter()
+        .map(|(when, name, email, system, via, invited_by)| {
+            let who = match (email.is_empty(), invited_by.is_empty()) {
+                (false, _) if name.is_empty() => email,
+                (false, _) => format!("{name}, {email}"),
+                (true, false) => format!("someone invited by {invited_by}"),
+                (true, true) => "someone invited to a session".to_string(),
+            };
+            let how = match via.as_str() {
+                "site" => "the site's button",
+                "line" => "their install line",
+                _ => "a session's invite",
+            };
+            json!({ "when": when, "who": who, "system": system, "how": how })
+        })
+        .collect();
+
+    let people: Vec<(String, String, String, Option<String>, f64, f64, f64, String, String, String, String, String, String)> = sqlx::query_as(&format!(
         "SELECT users.email, users.signed_in_with, date(users.created_at), date(users.last_seen_at), \
            CAST((SELECT COUNT(*) FROM (SELECT day FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days') \
                  UNION SELECT date(joined_at) FROM session_stays WHERE user_id = users.id AND date(joined_at) >= date('now', '-29 days'))) AS REAL), \
@@ -699,15 +840,18 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
            COALESCE((SELECT SUM(solo_minutes) / 60.0 FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days')), 0.0), \
            COALESCE((SELECT app_version || ' ' || os FROM usage_days WHERE user_id = users.id ORDER BY day DESC LIMIT 1), ''), \
            users.name, users.company, users.phone, \
-           COALESCE((SELECT group_concat(platform, ', ') FROM (SELECT DISTINCT platform FROM downloads WHERE user_id = users.id ORDER BY platform)), '') \
+           COALESCE((SELECT group_concat(platform, ', ') FROM (SELECT DISTINCT platform FROM downloads WHERE user_id = users.id ORDER BY platform)), ''), \
+           users.id \
          FROM users WHERE {PEOPLE} ORDER BY users.created_at DESC LIMIT 300"
     ))
     .fetch_all(pool)
     .await?;
     let people: Vec<Value> = people
         .into_iter()
-        .map(|(email, how, joined, last_seen, days, session_hours, solo_hours, version, name, company, phone, downloaded)| {
+        .map(|(email, how, joined, last_seen, days, session_hours, solo_hours, version, name, company, phone, downloaded, user_id)| {
             json!({
+                // What they did in sessions, last 30 days (see `did` above).
+                "did_last_30": did_by_person.remove(&user_id).unwrap_or_default(),
                 "name": name,
                 "company": company,
                 "phone": phone,
@@ -750,6 +894,9 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "connections_by_server_region": named(regions, "region", "connections"),
         "app_versions_last_30_days": named(versions, "version", "people"),
         "downloads_by_platform": named(platforms, "platform", "downloads"),
+        "downloads_by_system": downloads_by_system,
+        "recent_downloads": recent_downloads,
+        "what_people_did_last_30_days": what_people_did,
         "visitors_came_from_last_30_days": named(referrers, "site", "visits"),
         "pages_last_30_days": named(pages, "page", "views"),
         "people": people,
@@ -837,13 +984,73 @@ mod tests {
 
         // The owner hears who it was.
         let (_, text) = owner_note(&pool, "2000-01-01T00:00:00Z", [1, 1, 1]).await.unwrap().unwrap();
-        assert!(text.contains("- Ann Lee, ann@example.com: Mac") && text.contains("- Ann Lee, ann@example.com: Linux") && text.contains("- through a session's invite: Windows"), "{text}");
+        assert!(text.contains("- Ann Lee, ann@example.com: Mac") && text.contains("- Ann Lee, ann@example.com: Linux") && text.contains("- invited by Ann Lee, session \"s\": Windows"), "{text}");
         assert!(!text.contains("no name on it"));
         // And the numbers page shows it beside her name.
         let numbers = numbers(&pool).await.unwrap();
         let ann = numbers["people"].as_array().unwrap().iter().find(|person| person["email"] == "ann@example.com").unwrap();
         assert_eq!(ann["name"], "Ann Lee");
         assert_eq!(ann["downloaded"], "linux, mac");
+        // System by system, and the last ones first, the invited one with whose invite it was.
+        let mac = numbers["downloads_by_system"].as_array().unwrap().iter().find(|row| row["system"] == "mac").unwrap();
+        assert_eq!((mac["with_a_name"].as_i64(), mac["through_an_invite"].as_i64()), (Some(1), Some(0)));
+        assert!(mac["fetched_from_github"].is_null(), "GitHub not asked yet");
+        // GitHub's count stood at 40 when first looked at; then 3 more fetches,
+        // one of them hers through the site... and a new release starts again from 2.
+        sqlx::query("UPDATE downloads SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 minute')").execute(&pool).await.unwrap();
+        note_fetches(&pool, "mac", 40).await.unwrap();
+        sqlx::query("UPDATE github_fetches SET since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 minutes')").execute(&pool).await.unwrap();
+        note_fetches(&pool, "mac", 43).await.unwrap();
+        let after = super::numbers(&pool).await.unwrap();
+        let mac = after["downloads_by_system"].as_array().unwrap().iter().find(|row| row["system"] == "mac").unwrap().clone();
+        assert_eq!((mac["fetched_from_github"].as_i64(), mac["by_the_files_own_address"].as_i64()), (Some(3), Some(2)));
+        note_fetches(&pool, "mac", 2).await.unwrap();
+        let fetched: i64 = sqlx::query_scalar("SELECT fetched FROM github_fetches WHERE platform = 'mac'").fetch_one(&pool).await.unwrap();
+        assert_eq!(fetched, 5);
+        let latest = &numbers["recent_downloads"][0];
+        assert_eq!(latest["who"], "someone invited by Ann Lee, session \"s\"");
+        assert_eq!((latest["system"].as_str(), latest["how"].as_str()), (Some("windows"), Some("a session's invite")));
+        assert_eq!(numbers["recent_downloads"][2]["who"], "Ann Lee, ann@example.com");
+        assert!(text.contains("- invited by Ann Lee, session \"s\": Windows"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_numbers_say_what_people_did_in_sessions() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        account(&pool, "ann").await;
+        account(&pool, "ben").await;
+        sqlx::query("INSERT INTO sessions (id, name, owner_id, created_at) VALUES ('s1', 's', 'ann', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ('old', 'o', 'ann', '2020-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        arrived(&pool, "s1", "ann").await;
+        arrived(&pool, "s1", "ben").await;
+        for (sender, text) in [("ann", "hi"), ("ann", "there"), ("ben", "hello"), (crate::ws::AGENT_USER_ID, "from the team's AI")] {
+            sqlx::query("INSERT INTO chat_messages (session_id, sender, text) VALUES ('s1', ?, ?)").bind(sender).bind(text).execute(&pool).await.unwrap();
+        }
+        for (path, who, origin) in [("a.rs", "ann", Some("share")), ("b.rs", "ann", Some("share")), ("a.rs", "ben", Some("human")), ("c.rs", "ben", Some("agent")), ("a.rs", "live", Some("live"))] {
+            crate::history::record(&pool, "s1", path, "", &format!("{path} by {who}\n"), None, who, origin).await.unwrap();
+        }
+        sqlx::query("INSERT INTO agent_runs (session_id, user_id, run_id, agent, goal, status, files, summary, reviews, started_at, updated_at) VALUES ('s1', 'ben', 'r1', 'I-mode', 'g', 'done', '[]', NULL, '[]', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let numbers = numbers(&pool).await.unwrap();
+        let did = |what: &str| {
+            let row = numbers["what_people_did_last_30_days"].as_array().unwrap().iter().find(|row| row["what"] == what).unwrap().clone();
+            (row["people"].as_i64().unwrap(), row["times"].as_i64().unwrap())
+        };
+        assert_eq!(did("Started a session"), (1, 1), "the one from 2020 is too old to count");
+        assert_eq!(did("Joined a session"), (2, 2));
+        assert_eq!(did("Sent a message"), (2, 3), "the team's AI is not a person");
+        assert_eq!(did("Shared files with the team"), (1, 2));
+        assert_eq!(did("Saved a change of their own"), (1, 1));
+        assert_eq!(did("Had their AI change a file"), (1, 1));
+        assert_eq!(did("Set their AI on a task"), (1, 1));
+        let person = |email: &str| numbers["people"].as_array().unwrap().iter().find(|person| person["email"] == email).unwrap()["did_last_30"].clone();
+        assert_eq!(person("ann@example.com"), json!({ "sessions_started": 1, "sessions_joined": 1, "messages": 2, "files_shared": 2 }));
+        assert_eq!(person("ben@example.com"), json!({ "sessions_joined": 1, "messages": 1, "own_changes": 1, "ai_changes": 1, "ai_runs": 1 }));
     }
 
     #[tokio::test]
