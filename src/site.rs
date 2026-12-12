@@ -215,9 +215,9 @@ pub async fn signout() -> Response {
     ([(header::SET_COOKIE, no_site_cookie())], axum::response::Redirect::to("/download")).into_response()
 }
 
-/// The download page. A platform whose installer is on offer gets a button;
-/// with none on offer yet, the page is the waitlist it was before. Sign-in
-/// comes before a download: without `signed`, the buttons lead to it.
+/// The download page. A platform whose installer is on offer gets a button.
+/// Sign-in comes before a download: without `signed`, the buttons lead to it;
+/// with it, the page leads with that person's own install line.
 fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Signed>) -> String {
     let platforms = [("mac", "macOS", "Apple silicon"), ("windows", "Windows", "64-bit"), ("linux", "Linux", "x86_64")];
     let offered: Vec<bool> = platforms.iter().map(|(key, ..)| installer(key).is_some()).collect();
@@ -231,7 +231,7 @@ fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Sig
                 // The same button, by way of the sign-in page (the page says so above).
                 (true, _) => format!("<a class=\"button\" href=\"/auth/signin?download={key}\">Download</a>"),
                 (false, true) => "<span class=\"muted\">Coming soon</span>".to_string(),
-                (false, false) => "<span class=\"muted\">Tester builds</span>".to_string(),
+                (false, false) => "<span class=\"muted\">Not available right now</span>".to_string(),
             };
             format!("      <div class=\"platform\"><span><b>{name}</b> <span class=\"muted\">{kind}</span></span>{action}</div>\n")
         })
@@ -246,34 +246,40 @@ fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Sig
     if any && signed.is_none() {
         first_open.push_str(
             "    <h2>Or install with one command</h2>\n\
-             \x20   <p><a href=\"/auth/signin\">Sign in</a> and this page gives you one line to paste: in Terminal on a Mac or Linux, in PowerShell on Windows. It downloads I, installs it and opens it.</p>\n\
+             \x20   <p><a href=\"/auth/signin\">Sign in</a> and this page gives you one line to paste: in Terminal on a Mac or Linux, in PowerShell on Windows. It downloads I, installs it and opens it. I isn't registered with Apple or Microsoft yet, and installed this way it opens without their warning.</p>\n\
              \x20   <h2>Then</h2>\n\
              \x20   <p>Open I and choose <b>Sign in</b>: the same account, one click. After that you can work alone, or start a session and invite your team.</p>\n\
              \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>",
         );
     }
+    // For someone signed in, the command comes before the files: it is the
+    // quickest way in, and on a Mac the one that opens without macOS stopping
+    // it, since I isn't registered with Apple or Microsoft yet.
+    let mut quick = String::new();
     if any && signed.is_some() {
-        // The quickest way in, and on a Mac the one that opens without
-        // macOS stopping it: I isn't registered with Apple or Microsoft yet.
-        first_open.push_str("    <h2>Or install with one command</h2>\n");
+        quick.push_str("    <h2>Install with one command</h2>\n");
         if offered[0] || offered[2] {
             let who = match (offered[0], offered[2]) {
                 (true, true) => "Mac or Linux",
                 (true, false) => "Mac",
                 _ => "Linux",
             };
-            first_open.push_str(&format!(
+            quick.push_str(&format!(
                 "    <p><b>{who}</b>: open <b>Terminal</b>, paste this and press Return. It downloads I, installs it and opens it{}.</p>\n    {}\n",
                 if offered[0] { ", with no warning from macOS" } else { "" },
                 command(unix)
             ));
         }
         if offered[1] {
-            first_open.push_str(&format!(
+            quick.push_str(&format!(
                 "    <p><b>Windows</b>: open <b>PowerShell</b>, paste this and press Enter. It downloads I's setup and runs it.</p>\n    {}\n",
                 command(windows)
             ));
         }
+        quick.push_str(
+            "    <p class=\"muted\">The line carries your own key, so don't pass it on. I isn't registered with Apple or Microsoft yet: installed this way, it opens without their warning.</p>\n\
+             \x20   <h2>Or download the installer</h2>",
+        );
         // Shown when Download is pressed: what to do with the file.
         if offered[0] {
             first_open.push_str(&format!(
@@ -318,18 +324,12 @@ fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Sig
         );
     }
     let first_open = first_open.as_str();
-    let (lede, label, footer) = if any {
-        (
-            "Free. Sign in with Google or GitHub to download, then work alone or with your team and everyone's AI in one live session.",
-            "Not your platform yet, or want news? Leave your email",
-            "I is new. <a href=\"/feedback\">Tell us what breaks</a>.",
-        )
+    let lede = if any && signed.is_some() {
+        "Free. Install it, then work alone or with your team and everyone's AI in one live session."
+    } else if any {
+        "Free. Sign in with Google or GitHub to download, then work alone or with your team and everyone's AI in one live session."
     } else {
-        (
-            "I-IDE isn't publicly available yet. Join the waitlist and we'll email you when a build is ready for your team.",
-            "Work email",
-            "I-IDE is in private development.",
-        )
+        "I can't be downloaded right now. Please look in again soon."
     };
     // Who the page is for, and the way out.
     let rows = match signed {
@@ -341,10 +341,10 @@ fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Sig
     };
     DOWNLOAD
         .replace("{{LEDE}}", lede)
+        .replace("{{QUICK}}", quick.trim_end())
         .replace("{{PLATFORMS}}", rows.trim_end())
         .replace("{{FIRST_OPEN}}", first_open)
-        .replace("{{WAITLIST_LABEL}}", label)
-        .replace("{{FOOTER}}", footer)
+        .replace("{{FOOTER}}", "I is new. <a href=\"/feedback\">Tell us what breaks</a>.")
 }
 
 /// A command in a box, with a button that copies it. `text` is HTML-escaped
@@ -412,11 +412,13 @@ fn escape(text: &str) -> String {
 }
 
 fn html(template: &str) -> Response {
-    // Once an installer is on offer, every "Join the waitlist" button is a
-    // way to it.
+    // Every way to the download page says "Download"; while only one
+    // system is on offer, it says which.
     let template = match download_label(crate::usage::installer) {
-        Some(label) => std::borrow::Cow::Owned(template.replace("{{NAV}}", NAV).replace("Join the waitlist <span", &format!("{label} <span"))),
-        None => std::borrow::Cow::Borrowed(template),
+        Some(label) if label != "Download" => {
+            std::borrow::Cow::Owned(template.replace("{{NAV}}", NAV).replace("href=\"/download\">Download <span", &format!("href=\"/download\">{label} <span")))
+        }
+        _ => std::borrow::Cow::Borrowed(template),
     };
     let body = template
         .replace("{{CSS}}", CSS)
@@ -859,16 +861,20 @@ mod tests {
     #[test]
     fn the_download_page_offers_what_there_is() {
         let ann = Signed { email: "ann@example.com".to_string(), key: "k3y".to_string() };
-        // Nothing on offer yet: the waitlist, as before.
+        // Nothing on offer: said plainly, with no waitlist to join.
         let closed = download_page(|_| None, None);
-        assert!(closed.contains("isn't publicly available yet") && closed.contains("Tester builds"));
-        assert!(!closed.contains("/download/mac") && !closed.contains("Open Anyway") && !closed.contains("{{LEDE}}") && !closed.contains("{{PLATFORMS}}") && !closed.contains("{{FIRST_OPEN}}"));
+        assert!(closed.contains("can't be downloaded right now") && closed.contains("Not available right now"));
+        assert!(!closed.contains("/download/mac") && !closed.contains("Open Anyway") && ["{{LEDE}}", "{{QUICK}}", "{{PLATFORMS}}", "{{FIRST_OPEN}}", "{{FOOTER}}"].iter().all(|left| !closed.contains(left)) && !closed.to_lowercase().contains("waitlist"));
         // The Mac installer alone, for someone signed in: its button, how to
         // open it the first time, and the other two said to be coming.
         let mac = download_page(|platform| (platform == "mac").then(|| "https://example.com/I.dmg".to_string()), Some(&ann));
         assert!(mac.contains("href=\"/download/mac\"") && mac.contains("Open Anyway") && mac.contains("choose <b>Sign in</b>"));
         assert_eq!(mac.matches("Coming soon").count(), 2);
-        assert!(!mac.contains("/download/windows") && !mac.contains("isn't publicly available") && !mac.contains("{{WAITLIST_LABEL}}") && !mac.contains("{{FOOTER}}"));
+        assert!(!mac.contains("/download/windows") && !mac.contains("can't be downloaded") && !mac.contains("{{QUICK}}") && !mac.contains("{{FOOTER}}") && !mac.to_lowercase().contains("waitlist"));
+        // Her install line comes before the files: I isn't registered with
+        // Apple, and installed that way it opens without the warning.
+        assert!(mac.find("Install with one command").unwrap() < mac.find("Or download the installer").unwrap());
+        assert!(mac.find("I_KEY=k3y sh").unwrap() < mac.find("href=\"/download/mac\"").unwrap() && mac.contains("opens without their warning"));
         // Each offered system has its one-line install, with her key in it,
         // and help that shows when Download is pressed.
         assert!(mac.contains("curl -fsSL https://i-ide.dev/install.sh | I_KEY=k3y sh") && mac.contains("id=\"after-mac\"") && !mac.contains("install.ps1"));
@@ -893,6 +899,7 @@ mod tests {
         // No install line either: it comes with the person's key.
         assert!(!page.contains("install.sh") && !page.contains("install.ps1") && !page.contains("I_KEY") && !page.contains("\" data-platform=\""));
         assert!(page.contains("Sign in with Google or GitHub to download") && !page.contains("Signed in as"));
+        assert!(page.contains("opens without their warning") && !page.contains("{{QUICK}}") && !page.to_lowercase().contains("waitlist"));
         // What a system's name may be, and where a sign-in for it lands.
         assert_eq!(download_platform(Some("linux")), "linux");
         assert_eq!(download_platform(Some("https://evil.example")), "");
@@ -951,6 +958,18 @@ mod tests {
         assert_eq!(download_label(only(&[])), None);
         assert_eq!(download_label(only(&["mac"])), Some("Download for macOS"));
         assert_eq!(download_label(only(&["mac", "linux"])), Some("Download"));
+    }
+
+    #[tokio::test]
+    async fn nothing_on_the_site_asks_anyone_to_join_a_waitlist() {
+        for path in ["/", "/download", "/docs", "/docs/installation", "/docs/faq", "/feedback"] {
+            let page = body(page(path)).await.to_lowercase();
+            assert!(!page.contains("waitlist") && !page.contains("leave your email at"), "{path}");
+        }
+        // The buttons that used to say it lead to the download page.
+        let home = body(page("/")).await;
+        assert!(home.matches("href=\"/download\">Download <span").count() >= 3);
+        assert!(!INSTALL_SH.contains("Leave your email") && !INSTALL_PS1.contains("Leave your email"));
     }
 
     #[tokio::test]

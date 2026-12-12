@@ -31,11 +31,11 @@ try {
   Write-Host "The download didn't start. Sign in at $site/download and copy your own install line from there."
   return
 }
-# Until the Windows setup is out, the link leads back to the download page.
+# When the Windows setup isn't on offer, the link leads back to the download page.
 $start = [System.IO.File]::ReadAllBytes($setup) | Select-Object -First 2
 if (-not ($start.Count -eq 2 -and $start[0] -eq 0x4D -and $start[1] -eq 0x5A)) {
   Remove-Item $setup -ErrorAction SilentlyContinue
-  Write-Host "I for Windows isn't out yet. Leave your email at $site/download and we'll write when it is."
+  Write-Host "I for Windows can't be downloaded right now. See $site/download"
   return
 }
 Write-Host "Installing I..."

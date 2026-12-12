@@ -92,9 +92,9 @@ Linux)
   trap 'rm -rf "$work"' EXIT
   echo "Downloading I..."
   fetch linux "$work/I.tar.gz"
-  # Until the Linux package is out, the link leads back to the download page.
+  # When the Linux package isn't on offer, the link leads back to the download page.
   if ! tar -tzf "$work/I.tar.gz" >/dev/null 2>&1; then
-    echo "I for Linux isn't out yet. Leave your email at $site/download and we'll write when it is."
+    echo "I for Linux can't be downloaded right now. See $site/download"
     exit 1
   fi
   tar -xzf "$work/I.tar.gz" -C "$work"

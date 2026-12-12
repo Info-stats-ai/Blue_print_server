@@ -155,9 +155,12 @@ const INSTALLERS: [(&str, &str, &str); 3] = [
     ("linux", "DOWNLOAD_LINUX", "I-linux-x86_64.tar.gz"),
 ];
 
-/// Which of them the newest release holds, as last looked.
+/// Which of them the newest release holds, as last looked. All three are
+/// out, so each counts as there until a look says it isn't: a server that
+/// has just started, or can't reach the releases page for a moment, doesn't
+/// tell visitors there is nothing to download.
 static PUBLISHED: [std::sync::atomic::AtomicBool; 3] =
-    [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
+    [std::sync::atomic::AtomicBool::new(true), std::sync::atomic::AtomicBool::new(true), std::sync::atomic::AtomicBool::new(true)];
 
 /// Where each platform's installer is fetched from, if it is offered: the
 /// newest published release, or a link set for that platform (`DOWNLOAD_MAC`

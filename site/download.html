@@ -14,18 +14,11 @@
   <main class="stack" style="padding-block:40px 72px;max-width:44em">
     <h1>Download I</h1>
     <p class="lede">{{LEDE}}</p>
+{{QUICK}}
     <div class="platforms">
 {{PLATFORMS}}
     </div>
 {{FIRST_OPEN}}
-    <form id="waitlist">
-      <label for="waitlist-email">{{WAITLIST_LABEL}}</label>
-      <div class="row">
-        <input id="waitlist-email" type="email" autocomplete="email" required placeholder="you@company.com">
-        <button class="button" type="submit">Join the waitlist</button>
-      </div>
-      <p class="note" id="waitlist-note" role="status">We'll only use this to write to you about I.</p>
-    </form>
   </main>
   <footer>{{FOOTER}}</footer>
 </div>
@@ -58,24 +51,6 @@ document.addEventListener("click", function (event) {
   if (next) { next.hidden = false; next.scrollIntoView({ block: "center" }); }
   location.href = link.getAttribute("href");
 })();
-document.getElementById("waitlist").addEventListener("submit", async function (event) {
-  event.preventDefault();
-  var note = document.getElementById("waitlist-note");
-  note.classList.remove("error");
-  try {
-    var response = await fetch("/waitlist", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: document.getElementById("waitlist-email").value })
-    });
-    if (!response.ok) throw new Error();
-    note.textContent = "You're on the list. We'll write when there is news.";
-    event.target.reset();
-  } catch (_) {
-    note.classList.add("error");
-    note.textContent = "That didn't go through. Check the address and try again.";
-  }
-});
 </script>
 </body>
 </html>
