@@ -33,6 +33,39 @@ pub struct Ping {
     pub version: Option<String>,
     #[serde(default)]
     pub os: Option<String>,
+    /// What was done in the app since the last beat: a name for each kind of
+    /// thing ("asked_their_ai") and how many times. Names and counts only.
+    #[serde(default)]
+    pub did: Option<std::collections::HashMap<String, u64>>,
+}
+
+/// The most kinds of thing one beat may name, and the most times for one.
+const MOST_KINDS_A_BEAT: usize = 60;
+const MOST_TIMES_A_BEAT: u64 = 10_000;
+
+/// A name the app gave for something done in it, kept if it is one: lower
+/// case letters, digits and underscores, not long.
+fn feature_name(name: &str) -> Option<String> {
+    let fits = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    fits.then(|| name.to_string())
+}
+
+/// Adds what one beat says was done in the app to that person's day.
+async fn record_did(pool: &SqlitePool, user_id: &str, did: std::collections::HashMap<String, u64>) -> Result<(), sqlx::Error> {
+    let mut named: Vec<(String, u64)> = did.into_iter().filter_map(|(name, times)| Some((feature_name(&name)?, times.min(MOST_TIMES_A_BEAT)))).filter(|(_, times)| *times > 0).collect();
+    named.sort();
+    for (feature, times) in named.into_iter().take(MOST_KINDS_A_BEAT) {
+        sqlx::query(
+            "INSERT INTO feature_days (user_id, day, feature, count) VALUES (?, date('now'), ?, ?) \
+             ON CONFLICT(user_id, day, feature) DO UPDATE SET count = count + excluded.count",
+        )
+        .bind(user_id)
+        .bind(&feature)
+        .bind(times as i64)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// The most minutes one beat may add: the app sends one every ten.
@@ -60,6 +93,9 @@ pub async fn ping(
     // "1.26.0+stable.<commit>" is stored as "1.26.0".
     let version = ping.version.map(|version| version.split('+').next().unwrap_or_default().to_string());
     record_ping(&state.pool, &user_id, opened, solo, &short_label(version), &short_label(ping.os)).await?;
+    if let Some(did) = ping.did {
+        record_did(&state.pool, &user_id, did).await?;
+    }
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -205,10 +241,45 @@ async fn newest_release_files(client: &reqwest::Client) -> Option<Vec<(String, i
         ask = ask.bearer_auth(token);
     }
     let answer = ask.send().await.ok()?;
-    if !answer.status().is_success() {
+    // Said once when it changes, not every five minutes: a token that has
+    // run out, or can't read the page, shows here.
+    static LAST: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let status = answer.status();
+    if LAST.swap(status.as_u16(), std::sync::atomic::Ordering::Relaxed) != status.as_u16() {
+        match status.is_success() {
+            true => println!("installers: the releases page was read"),
+            false => eprintln!("installers: the releases page couldn't be read ({status}); is RELEASES_TOKEN still good?"),
+        }
+    }
+    if !status.is_success() {
         return None;
     }
     Some(release_files(&answer.json::<Value>().await.ok()?))
+}
+
+/// `GET /download/ready`: whether each installer can be handed out right
+/// now, so a look from outside can tell before a visitor finds out. With
+/// the owner's token, "one_by_one" says GitHub gave an address of its own
+/// for the file. No address is shown. Asked at most once a minute.
+pub async fn ready() -> Json<Value> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+    if let Ok(last) = LAST.lock()
+        && let Some((at, answer)) = last.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return Json(answer.clone());
+    }
+    let with_token = releases_token().is_some();
+    let mut systems = serde_json::Map::new();
+    for (at, (platform, _, _)) in INSTALLERS.iter().enumerate() {
+        let one_by_one = with_token && passing_link(at).await.is_some();
+        systems.insert(platform.to_string(), json!({ "offered": installer(platform).is_some(), "one_by_one": one_by_one }));
+    }
+    let answer = json!({ "with_token": with_token, "systems": systems });
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((std::time::Instant::now(), answer.clone()));
+    }
+    Json(answer)
 }
 
 /// An address for `platform`'s installer that works for a few minutes, for
@@ -831,6 +902,17 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         }
     }
 
+    // What people use in the app itself, as the app counts it by name.
+    let used: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
+        "SELECT feature, COUNT(DISTINCT user_id), SUM(count) FROM feature_days \
+         WHERE day >= date('now', '-29 days') AND user_id IN (SELECT id FROM users WHERE {PEOPLE}) GROUP BY feature ORDER BY 3 DESC, 1 LIMIT 80"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let what_people_use: Vec<Value> = used.into_iter().map(|(feature, people, times)| json!({ "what": feature.replace('_', " "), "people": people, "times": times })).collect();
+    let used_by_person: std::collections::HashMap<String, i64> =
+        sqlx::query_as::<_, (String, i64)>("SELECT user_id, SUM(count) FROM feature_days WHERE day >= date('now', '-29 days') GROUP BY user_id").fetch_all(pool).await?.into_iter().collect();
+
     // Downloads, system by system: how many had a name on them, how many
     // came through a session's invite, and how many GitHub says it served
     // in all (the rest were fetched by the file's own address, unsigned-in).
@@ -906,6 +988,8 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
             json!({
                 // What they did in sessions, last 30 days (see `did` above).
                 "did_last_30": did_by_person.remove(&user_id).unwrap_or_default(),
+                // Everything the app counted them doing, added up.
+                "app_actions_last_30": used_by_person.get(&user_id).copied().unwrap_or(0),
                 "name": name,
                 "company": company,
                 "phone": phone,
@@ -951,6 +1035,7 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         "downloads_by_system": downloads_by_system,
         "recent_downloads": recent_downloads,
         "what_people_did_last_30_days": what_people_did,
+        "what_people_use_in_the_app_last_30_days": what_people_use,
         "visitors_came_from_last_30_days": named(referrers, "site", "visits"),
         "pages_last_30_days": named(pages, "page", "views"),
         "people": people,
@@ -1066,6 +1151,29 @@ mod tests {
         assert_eq!((latest["system"].as_str(), latest["how"].as_str()), (Some("windows"), Some("a session's invite")));
         assert_eq!(numbers["recent_downloads"][2]["who"], "Ann Lee, ann@example.com");
         assert!(text.contains("- invited by Ann Lee, session \"s\": Windows"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn what_the_app_says_was_done_is_added_up_by_name() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        account(&pool, "ann").await;
+        account(&pool, "ben").await;
+        let did = |pairs: &[(&str, u64)]| pairs.iter().map(|(name, times)| (name.to_string(), *times)).collect::<std::collections::HashMap<_, _>>();
+        record_did(&pool, "ann", did(&[("asked_their_ai", 3), ("opened_a_terminal", 1), ("Robert'); DROP TABLE users;--", 9), ("", 4), ("zero_times", 0)])).await.unwrap();
+        record_did(&pool, "ann", did(&[("asked_their_ai", 2)])).await.unwrap();
+        record_did(&pool, "ben", did(&[("asked_their_ai", 50_000_000)])).await.unwrap();
+        // Someone who isn't an account of ours counts for nothing.
+        record_did(&pool, "nobody", did(&[("asked_their_ai", 7)])).await.unwrap();
+
+        let numbers = numbers(&pool).await.unwrap();
+        let used = numbers["what_people_use_in_the_app_last_30_days"].as_array().unwrap();
+        assert_eq!(used.len(), 2, "names that aren't names are dropped: {used:?}");
+        assert_eq!(used[0], json!({ "what": "asked their ai", "people": 2, "times": 5 + 10_000 }));
+        assert_eq!(used[1], json!({ "what": "opened a terminal", "people": 1, "times": 1 }));
+        let ann = numbers["people"].as_array().unwrap().iter().find(|person| person["email"] == "ann@example.com").unwrap();
+        assert_eq!(ann["app_actions_last_30"], 6);
+        assert_eq!(feature_name("saved_a_file"), Some("saved_a_file".to_string()));
+        assert_eq!(feature_name("Saved A File"), None);
     }
 
     #[test]

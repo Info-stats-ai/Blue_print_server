@@ -221,6 +221,7 @@ async fn main() {
         .route("/auth/done", get(site::signed_in))
         .route("/auth/signout", get(site::signout))
         // An installer: counted, then fetched from where it is kept.
+        .route("/download/ready", get(usage::ready))
         .route("/download/{platform}", get(usage::download))
         // The owner's numbers, for whoever holds the owner's key.
         .route("/admin/numbers", get(usage::numbers_handler))
