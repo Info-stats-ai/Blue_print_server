@@ -187,12 +187,91 @@ pub fn spawn_installer_watch(client: reqwest::Client) {
     });
 }
 
-/// `GET /download/{platform}`: counts it, then sends the browser to the file.
-pub async fn download(State(state): State<AppState>, method: axum::http::Method, Path(platform): Path<String>) -> Response {
-    let Some(link) = installer(&platform) else {
+/// What an install line adds to the address it fetches the installer from.
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadQuery {
+    /// A signed-in person's own line carries their key.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// An invite's line carries the session's code.
+    #[serde(default)]
+    pub join: Option<String>,
+}
+
+/// The key that stands for `user_id` in their install line, made the first
+/// time the download page shows them one.
+pub async fn install_key(pool: &SqlitePool, user_id: &str) -> Option<String> {
+    let kept = || sqlx::query_scalar::<_, String>("SELECT key FROM install_keys WHERE user_id = ?").bind(user_id).fetch_optional(pool);
+    if let Ok(Some(key)) = kept().await {
+        return Some(key);
+    }
+    let key: String = uuid::Uuid::new_v4().simple().to_string().chars().take(20).collect();
+    if let Err(error) = sqlx::query("INSERT OR IGNORE INTO install_keys (key, user_id) VALUES (?, ?)").bind(&key).bind(user_id).execute(pool).await {
+        eprintln!("usage: couldn't make an install key: {error}");
+        return None;
+    }
+    kept().await.ok().flatten()
+}
+
+/// Who is asking for an installer, and how: signed in on the site, holding
+/// their own install line, or invited to a live session (they sign in inside
+/// the app, moments later). `None`: nobody we know, so sign-in comes first.
+async fn downloader(state: &AppState, headers: &HeaderMap, query: &DownloadQuery) -> Option<(Option<String>, &'static str)> {
+    if let Some(user_id) = crate::site::site_user(headers, &state.jwt_secret) {
+        return Some((Some(user_id), "site"));
+    }
+    if let Some(key) = query.key.as_deref().filter(|key| !key.is_empty() && key.len() <= 64 && key.chars().all(|c| c.is_ascii_alphanumeric())) {
+        let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM install_keys WHERE key = ?").bind(key).fetch_optional(&state.pool).await.ok().flatten();
+        if let Some(user_id) = owner {
+            return Some((Some(user_id), "line"));
+        }
+    }
+    if let Some(code) = query.join.as_deref().and_then(crate::handlers::normalize_join_code) {
+        let live: Option<String> =
+            sqlx::query_scalar("SELECT id FROM sessions WHERE join_code = ? AND ended_at IS NULL").bind(&code).fetch_optional(&state.pool).await.ok().flatten();
+        if live.is_some() {
+            return Some((None, "invite"));
+        }
+    }
+    None
+}
+
+/// What a terminal is told when it asks for an installer without saying who
+/// it is for.
+pub const SIGN_IN_FIRST: &str = "Sign in at https://i-ide.dev/download to download I: the page then gives you your own install line.\n";
+
+/// `GET /download/{platform}`: for someone signed in, counts the download
+/// under their name and sends them to the file. Anyone else is sent to sign
+/// in first (a browser), or told to (a terminal).
+pub async fn download(
+    State(state): State<AppState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    Path(platform): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<DownloadQuery>,
+) -> Response {
+    let link = installer(&platform);
+    send_installer(&state, method, &headers, &platform, &query, link).await
+}
+
+/// The answer to a request for `platform`'s installer, which is at `link`
+/// when it is on offer.
+async fn send_installer(state: &AppState, method: axum::http::Method, headers: &HeaderMap, platform: &str, query: &DownloadQuery, link: Option<String>) -> Response {
+    let Some(link) = link else {
         return Redirect::temporary("/download").into_response();
     };
-    // A look at where the link goes (a link preview, a checker) isn't a download.
+    let Some((user_id, via)) = downloader(state, headers, query).await else {
+        // A look at where the link goes (a link preview, a checker) gets the page.
+        if method != axum::http::Method::GET {
+            return Redirect::temporary("/download").into_response();
+        }
+        return if header_text(headers, header::ACCEPT).contains("text/html") {
+            Redirect::temporary(&format!("/auth/signin?download={platform}")).into_response()
+        } else {
+            (StatusCode::UNAUTHORIZED, SIGN_IN_FIRST).into_response()
+        };
+    };
+    // A look at where the link goes isn't a download.
     if method != axum::http::Method::GET {
         return Redirect::temporary(&link).into_response();
     }
@@ -200,13 +279,16 @@ pub async fn download(State(state): State<AppState>, method: axum::http::Method,
         "INSERT INTO download_days (day, platform, count) VALUES (date('now'), ?, 1) \
          ON CONFLICT(day, platform) DO UPDATE SET count = count + 1",
     )
-    .bind(&platform)
+    .bind(platform)
     .execute(&state.pool)
     .await
     {
         eprintln!("usage: couldn't count a download: {error}");
     }
-    let counter = match platform.as_str() {
+    if let Err(error) = sqlx::query("INSERT INTO downloads (user_id, platform, via) VALUES (?, ?, ?)").bind(&user_id).bind(platform).bind(via).execute(&state.pool).await {
+        eprintln!("usage: couldn't note who downloaded: {error}");
+    }
+    let counter = match platform {
         "mac" => &NEW_DOWNLOADS[0],
         "windows" => &NEW_DOWNLOADS[1],
         _ => &NEW_DOWNLOADS[2],
@@ -240,6 +322,13 @@ async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Resu
     .bind(since)
     .fetch_all(pool)
     .await?;
+    let who: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(users.name, ''), COALESCE(users.email, ''), downloads.platform, downloads.via FROM downloads \
+         LEFT JOIN users ON users.id = downloads.user_id WHERE julianday(downloads.created_at) > julianday(?) ORDER BY downloads.id LIMIT 50",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
     let downloaded: u64 = downloads.iter().sum();
     if downloaded == 0 && accounts.is_empty() && said.is_empty() {
         return Ok(None);
@@ -251,7 +340,21 @@ async fn owner_note(pool: &SqlitePool, since: &str, downloads: [u64; 3]) -> Resu
         headline.push(counted(downloaded as usize, "download", "downloads"));
         let parts: Vec<String> =
             [("Mac", downloads[0]), ("Windows", downloads[1]), ("Linux", downloads[2])].iter().filter(|(_, count)| *count > 0).map(|(name, count)| format!("{name} {count}")).collect();
-        text.push_str(&format!("Downloads: {downloaded} ({})\nA download has no name on it: people are known once they sign in.\n\n", parts.join(", ")));
+        text.push_str(&format!("Downloads: {downloaded} ({})\n", parts.join(", ")));
+        // Sign-in comes before a download, so each has a name on it; one
+        // fetched through a session's invite signs in inside the app.
+        let system = |platform: &str| match platform {
+            "mac" => "Mac",
+            "windows" => "Windows",
+            _ => "Linux",
+        };
+        for (name, email, platform, via) in &who {
+            match (via.as_str(), email.is_empty()) {
+                ("invite", _) | (_, true) => text.push_str(&format!("- through a session's invite: {}\n", system(platform))),
+                _ => text.push_str(&format!("- {}{email}: {}\n", if name.is_empty() { String::new() } else { format!("{name}, ") }, system(platform))),
+            }
+        }
+        text.push('\n');
     }
     if !accounts.is_empty() {
         headline.push(counted(accounts.len(), "new account", "new accounts"));
@@ -660,6 +763,72 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_needs_someone_signed_in_and_is_noted_under_their_name() {
+        use axum::http::Method;
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        account(&pool, "ann").await;
+        sqlx::query("UPDATE users SET name = 'Ann Lee' WHERE id = 'ann'").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, name, owner_id, created_at, join_code) VALUES ('s1', 's', 'ann', 'now', 'K7QF3M'), ('s2', 'over', 'ann', 'now', 'ENDED1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET ended_at = 'now' WHERE id = 's2'").execute(&pool).await.unwrap();
+        let state = crate::test_state(pool.clone());
+        let file = || Some("https://example.com/I.dmg".to_string());
+        let with = |name: axum::http::HeaderName, value: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        let browser = || with(header::ACCEPT, "text/html,application/xhtml+xml".to_string());
+        let nobody = DownloadQuery::default;
+        let went_to = |response: &Response| response.headers().get(header::LOCATION).map(|value| value.to_str().unwrap().to_string());
+        let noted = || async { sqlx::query_as::<_, (Option<String>, String, String)>("SELECT user_id, platform, via FROM downloads ORDER BY id").fetch_all(&pool).await.unwrap() };
+
+        // Nobody signed in: a browser is sent to sign in, a terminal is told to, and nothing is counted.
+        let response = send_installer(&state, Method::GET, &browser(), "mac", &nobody(), file()).await;
+        assert_eq!(went_to(&response).as_deref(), Some("/auth/signin?download=mac"));
+        let response = send_installer(&state, Method::GET, &with(header::USER_AGENT, "curl/8.7.1".to_string()), "mac", &nobody(), file()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // A look at the link, by anyone: the page, never the file.
+        let response = send_installer(&state, Method::HEAD, &browser(), "mac", &nobody(), file()).await;
+        assert_eq!(went_to(&response).as_deref(), Some("/download"));
+        // The app's own sign-in is not a website pass, a made-up key opens nothing, and an ended session's code neither.
+        let app_token = crate::auth::create_jwt("ann", &state.jwt_secret).unwrap();
+        let response = send_installer(&state, Method::GET, &with(header::COOKIE, format!("i_account={app_token}")), "mac", &nobody(), file()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for query in [DownloadQuery { key: Some("madeup".into()), join: None }, DownloadQuery { key: None, join: Some("ENDED1".into()) }, DownloadQuery { key: None, join: Some("NOSUCH".into()) }] {
+            assert_eq!(send_installer(&state, Method::GET, &HeaderMap::new(), "mac", &query, file()).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(noted().await.is_empty());
+
+        // Signed in on the site: the file, under her name.
+        let pass = crate::auth::create_site_pass("ann", &state.jwt_secret).unwrap();
+        let signed_in = with(header::COOKIE, format!("other=1; i_account={pass}"));
+        let response = send_installer(&state, Method::GET, &signed_in, "mac", &nobody(), file()).await;
+        assert_eq!(went_to(&response).as_deref(), Some("https://example.com/I.dmg"));
+        // Her install line, from a terminal: the same key every time.
+        let key = install_key(&pool, "ann").await.unwrap();
+        assert_eq!(install_key(&pool, "ann").await.as_deref(), Some(key.as_str()));
+        let response = send_installer(&state, Method::GET, &HeaderMap::new(), "linux", &DownloadQuery { key: Some(key), join: None }, file()).await;
+        assert_eq!(went_to(&response).as_deref(), Some("https://example.com/I.dmg"));
+        // Someone invited to a live session: they sign in inside the app.
+        let response = send_installer(&state, Method::GET, &HeaderMap::new(), "windows", &DownloadQuery { key: None, join: Some("k7qf3m".into()) }, file()).await;
+        assert_eq!(went_to(&response).as_deref(), Some("https://example.com/I.dmg"));
+        assert_eq!(
+            noted().await,
+            [(Some("ann".to_string()), "mac".to_string(), "site".to_string()), (Some("ann".to_string()), "linux".to_string(), "line".to_string()), (None, "windows".to_string(), "invite".to_string())]
+        );
+        // A system with no installer yet: the page, whoever asks.
+        assert_eq!(went_to(&send_installer(&state, Method::GET, &signed_in, "mac", &nobody(), None).await).as_deref(), Some("/download"));
+
+        // The owner hears who it was.
+        let (_, text) = owner_note(&pool, "2000-01-01T00:00:00Z", [1, 1, 1]).await.unwrap().unwrap();
+        assert!(text.contains("- Ann Lee, ann@example.com: Mac") && text.contains("- Ann Lee, ann@example.com: Linux") && text.contains("- through a session's invite: Windows"), "{text}");
+        assert!(!text.contains("no name on it"));
     }
 
     #[tokio::test]

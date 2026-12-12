@@ -49,6 +49,21 @@ pub fn create_phone_pass(user_id: &str, session_id: &str, secret: &str) -> Resul
     sign(user_id, secret, PHONE_LINK_TTL_SECONDS, Some(format!("phone:{session_id}")))
 }
 
+/// How long a browser stays signed in to the website.
+pub const SITE_PASS_TTL_SECONDS: i64 = 60 * 60 * 24 * 30;
+
+/// A pass for `user_id`'s browser on the website: it says who is asking for
+/// a download. It is not a sign-in to the app: nothing else accepts it.
+pub fn create_site_pass(user_id: &str, secret: &str) -> Result<String, AppError> {
+    sign(user_id, secret, SITE_PASS_TTL_SECONDS, Some("site".to_string()))
+}
+
+/// Whose website pass `pass` is. `None` for anything else, an app's own
+/// sign-in included: that never sits in a browser's cookies.
+pub fn site_pass_user(pass: &str, secret: &str) -> Option<String> {
+    decode_jwt(pass, secret).ok().filter(|claims| claims.scope.as_deref() == Some("site")).map(|claims| claims.sub)
+}
+
 fn sign(user_id: &str, secret: &str, seconds: i64, scope: Option<String>) -> Result<String, AppError> {
     let exp = (Utc::now().timestamp() + seconds) as usize;
     let claims = Claims {

@@ -219,6 +219,7 @@ async fn main() {
         .route("/j/{code}", get(handlers::short_join_page))
         .route("/auth/signin", get(site::signin))
         .route("/auth/done", get(site::signed_in))
+        .route("/auth/signout", get(site::signout))
         // An installer: counted, then fetched from where it is kept.
         .route("/download/{platform}", get(usage::download))
         // The owner's numbers, for whoever holds the owner's key.

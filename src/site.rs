@@ -133,9 +133,92 @@ fn indexable(template: &str, path: &str) -> Response {
     html(&template.replacen("</head>", &head, 1))
 }
 
+/// The cookie that keeps a browser signed in to the website.
+const SITE_COOKIE: &str = "i_account";
+
+/// The `Set-Cookie` value that signs a browser in to the website with `pass`
+/// (see `auth::create_site_pass`). Scripts on the page can't read it, and
+/// other sites' requests don't carry it.
+pub fn site_cookie(pass: &str) -> String {
+    let secure = std::env::var("PUBLIC_BASE_URL").is_ok_and(|base| base.starts_with("https://"));
+    format!(
+        "{SITE_COOKIE}={pass}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{}",
+        crate::auth::SITE_PASS_TTL_SECONDS,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// The `Set-Cookie` value that signs a browser out of the website.
+fn no_site_cookie() -> String {
+    format!("{SITE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+}
+
+/// Who this browser is signed in to the website as, if anyone.
+pub fn site_user(headers: &axum::http::HeaderMap, secret: &str) -> Option<String> {
+    let name = format!("{SITE_COOKIE}=");
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(name.as_str()))
+        .find_map(|pass| crate::auth::site_pass_user(pass, secret))
+}
+
+/// The systems a download can be asked for by name; anything else means
+/// "the download page".
+pub fn download_platform(asked: Option<&str>) -> &'static str {
+    match asked {
+        Some("mac") => "mac",
+        Some("windows") => "windows",
+        Some("linux") => "linux",
+        _ => "",
+    }
+}
+
+/// Where a browser goes once it is signed in for a download: the download
+/// page, which starts the download asked for.
+pub fn after_site_sign_in(platform: &str) -> String {
+    match download_platform(Some(platform)) {
+        "" => "/download".to_string(),
+        platform => format!("/download?get={platform}"),
+    }
+}
+
+/// Someone signed in to the website, as the download page shows them.
+pub struct Signed {
+    pub email: String,
+    /// The key their install line carries (see `usage::install_key`).
+    pub key: String,
+}
+
+/// `/download` for this browser: with the buttons and the person's own
+/// install line when it is signed in, asking to sign in when it isn't.
+pub async fn download_for(state: &crate::AppState, headers: &axum::http::HeaderMap) -> Response {
+    let mut signed = None;
+    if let Some(user_id) = site_user(headers, &state.jwt_secret) {
+        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?").bind(&user_id).fetch_optional(&state.pool).await.ok().flatten();
+        if let (Some(email), Some(key)) = (email, crate::usage::install_key(&state.pool, &user_id).await) {
+            signed = Some(Signed { email, key });
+        }
+    }
+    let mut response = indexable(&download_page(crate::usage::installer, signed.as_ref()), "/download");
+    if signed.is_some() {
+        // One person's page, with their key in it: nothing keeps a copy.
+        response.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// `GET /auth/signout`: signs this browser out of the website.
+pub async fn signout() -> Response {
+    ([(header::SET_COOKIE, no_site_cookie())], axum::response::Redirect::to("/download")).into_response()
+}
+
 /// The download page. A platform whose installer is on offer gets a button;
-/// with none on offer yet, the page is the waitlist it was before.
-fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
+/// with none on offer yet, the page is the waitlist it was before. Sign-in
+/// comes before a download: without `signed`, the buttons lead to it.
+fn download_page(installer: impl Fn(&str) -> Option<String>, signed: Option<&Signed>) -> String {
     let platforms = [("mac", "macOS", "Apple silicon"), ("windows", "Windows", "64-bit"), ("linux", "Linux", "x86_64")];
     let offered: Vec<bool> = platforms.iter().map(|(key, ..)| installer(key).is_some()).collect();
     let any = offered.iter().any(|offered| *offered);
@@ -144,7 +227,9 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         .zip(&offered)
         .map(|((key, name, kind), offered)| {
             let action = match (*offered, any) {
-                (true, _) => format!("<a class=\"button\" href=\"/download/{key}\" data-platform=\"{key}\">Download</a>"),
+                (true, _) if signed.is_some() => format!("<a class=\"button\" href=\"/download/{key}\" data-platform=\"{key}\">Download</a>"),
+                // The same button, by way of the sign-in page (the page says so above).
+                (true, _) => format!("<a class=\"button\" href=\"/auth/signin?download={key}\">Download</a>"),
                 (false, true) => "<span class=\"muted\">Coming soon</span>".to_string(),
                 (false, false) => "<span class=\"muted\">Tester builds</span>".to_string(),
             };
@@ -152,10 +237,22 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         })
         .collect();
     let command = command_box;
-    let unix = "curl -fsSL https://i-ide.dev/install.sh | sh";
-    let windows = "irm https://i-ide.dev/install.ps1 | iex";
+    // The person's own line: its key says who the download is for.
+    let key = signed.map(|signed| signed.key.as_str()).unwrap_or_default();
+    let unix = format!("curl -fsSL https://i-ide.dev/install.sh | I_KEY={key} sh");
+    let windows = format!("$env:I_KEY='{key}'; irm https://i-ide.dev/install.ps1 | iex");
+    let (unix, windows) = (unix.as_str(), windows.as_str());
     let mut first_open = String::new();
-    if any {
+    if any && signed.is_none() {
+        first_open.push_str(
+            "    <h2>Or install with one command</h2>\n\
+             \x20   <p><a href=\"/auth/signin\">Sign in</a> and this page gives you one line to paste: in Terminal on a Mac or Linux, in PowerShell on Windows. It downloads I, installs it and opens it.</p>\n\
+             \x20   <h2>Then</h2>\n\
+             \x20   <p>Open I and choose <b>Sign in</b>: the same account, one click. After that you can work alone, or start a session and invite your team.</p>\n\
+             \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>",
+        );
+    }
+    if any && signed.is_some() {
         // The quickest way in, and on a Mac the one that opens without
         // macOS stopping it: I isn't registered with Apple or Microsoft yet.
         first_open.push_str("    <h2>Or install with one command</h2>\n");
@@ -216,14 +313,14 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
         }
         first_open.push_str(
             "    <h2>Then</h2>\n\
-             \x20   <p>Sign in once with GitHub or Google. After that you can work alone, or start a session and invite your team.</p>\n\
+             \x20   <p>Open I and choose <b>Sign in</b>: the same account, one click. After that you can work alone, or start a session and invite your team.</p>\n\
              \x20   <p class=\"muted\">I counts that the app was opened, for how long, and whether you were in a session. It never sends us your code, your files' names or what you and your AI say. <a href=\"/docs/faq#what-we-count\">What we count</a></p>",
         );
     }
     let first_open = first_open.as_str();
     let (lede, label, footer) = if any {
         (
-            "Free to download. Sign in once when it opens, then work alone or with your team and everyone's AI in one live session.",
+            "Free. Sign in with Google or GitHub to download, then work alone or with your team and everyone's AI in one live session.",
             "Not your platform yet, or want news? Leave your email",
             "I is new. <a href=\"/feedback\">Tell us what breaks</a>.",
         )
@@ -233,6 +330,14 @@ fn download_page(installer: impl Fn(&str) -> Option<String>) -> String {
             "Work email",
             "I-IDE is in private development.",
         )
+    };
+    // Who the page is for, and the way out.
+    let rows = match signed {
+        Some(signed) if any => format!(
+            "{rows}      <p class=\"muted\">Signed in as {}. <a href=\"/auth/signout\">Sign out</a></p>\n",
+            escape(&signed.email)
+        ),
+        _ => rows,
     };
     DOWNLOAD
         .replace("{{LEDE}}", lede)
@@ -334,7 +439,8 @@ fn html(template: &str) -> Response {
 pub fn page(path: &str) -> Response {
     match path.trim_end_matches('/') {
         "" => indexable(HOME, "/"),
-        "/download" => indexable(&download_page(crate::usage::installer), "/download"),
+        // As anyone not signed in sees it; `download_for` is the page for a browser that is.
+        "/download" => indexable(&download_page(crate::usage::installer, None), "/download"),
         // The owner's numbers: the page is plain, the numbers need the key.
         "/numbers" => html(NUMBERS),
         // Where the app's Help menu sends someone with a problem or an idea.
@@ -520,29 +626,33 @@ fn doc_image(name: &str) -> Response {
 pub struct SigninQuery {
     pub redirect_port: Option<u16>,
     pub public_key: Option<String>,
+    /// Opened from the website: the system whose download follows the
+    /// sign-in, if one was chosen.
+    pub download: Option<String>,
 }
 
-/// `GET /auth/signin`: the page the IDE opens. The provider buttons carry the
-/// IDE's port and key on to `oauth::start`. Opened from the website there's no
-/// IDE waiting, so it points to the app instead.
-pub async fn signin(Query(query): Query<SigninQuery>) -> Response {
-    let (from_ide, from_web) = match query.redirect_port {
+/// `GET /auth/signin`: the page the IDE opens, and the page the website's
+/// Download buttons lead to. The provider buttons carry on to `oauth::start`
+/// where the sign-in is to end up: the IDE's port and key, or the download.
+pub async fn signin(State(state): State<crate::AppState>, headers: axum::http::HeaderMap, Query(query): Query<SigninQuery>) -> Response {
+    let (params, title, sub) = match query.redirect_port {
         Some(port) => {
             let mut params = format!("redirect_port={port}");
             if let Some(public_key) = &query.public_key {
                 params.push_str(&format!("&public_key={}", urlencoding::encode(public_key)));
             }
-            (params, "hidden")
+            (params, "Sign in to I", "Free. One account for the app and your team's sessions.")
         }
-        None => (String::new(), ""),
+        None => {
+            let platform = download_platform(query.download.as_deref());
+            // Already signed in here: straight on to the download.
+            if site_user(&headers, &state.jwt_secret).is_some() {
+                return axum::response::Redirect::to(&after_site_sign_in(platform)).into_response();
+            }
+            (format!("download={platform}"), "Sign in to download I", "Free. One account for the download, the app and your team's sessions.")
+        }
     };
-    let ide_hidden = if query.redirect_port.is_some() { "" } else { "hidden" };
-    html(
-        &SIGNIN
-            .replace("{{PARAMS}}", &from_ide)
-            .replace("{{IDE_HIDDEN}}", ide_hidden)
-            .replace("{{WEB_HIDDEN}}", from_web),
-    )
+    html(&SIGNIN.replace("{{PARAMS}}", &params).replace("{{TITLE}}", title).replace("{{SUB}}", sub))
 }
 
 /// The form a new account fills in after choosing GitHub or Google.
@@ -566,10 +676,12 @@ pub fn profile_page(ticket: &str, email: &str, name: &str, phone: &str, company:
 pub fn signed_in_page(onward: Option<&str>) -> Response {
     let (refresh, text, action) = match onward {
         Some(address) => {
+            // On to the app on their own computer, or to the download.
+            let words = if address.starts_with("/download") { "Taking you to your download\u{2026}" } else { "Taking you back to I\u{2026}" };
             let address = escape(address);
             (
                 format!("<meta http-equiv=\"refresh\" content=\"0; url={address}\">\n"),
-                "Taking you back to I\u{2026}",
+                words,
                 format!("<p class=\"sub small\">Nothing happening? <a href=\"{address}\">Continue</a></p>"),
             )
         }
@@ -746,26 +858,66 @@ mod tests {
 
     #[test]
     fn the_download_page_offers_what_there_is() {
+        let ann = Signed { email: "ann@example.com".to_string(), key: "k3y".to_string() };
         // Nothing on offer yet: the waitlist, as before.
-        let closed = download_page(|_| None);
+        let closed = download_page(|_| None, None);
         assert!(closed.contains("isn't publicly available yet") && closed.contains("Tester builds"));
         assert!(!closed.contains("/download/mac") && !closed.contains("Open Anyway") && !closed.contains("{{LEDE}}") && !closed.contains("{{PLATFORMS}}") && !closed.contains("{{FIRST_OPEN}}"));
-        // The Mac installer alone: its button, how to open it the first
-        // time, and the other two said to be coming.
-        let mac = download_page(|platform| (platform == "mac").then(|| "https://example.com/I.dmg".to_string()));
-        assert!(mac.contains("href=\"/download/mac\"") && mac.contains("Open Anyway") && mac.contains("Sign in once"));
+        // The Mac installer alone, for someone signed in: its button, how to
+        // open it the first time, and the other two said to be coming.
+        let mac = download_page(|platform| (platform == "mac").then(|| "https://example.com/I.dmg".to_string()), Some(&ann));
+        assert!(mac.contains("href=\"/download/mac\"") && mac.contains("Open Anyway") && mac.contains("choose <b>Sign in</b>"));
         assert_eq!(mac.matches("Coming soon").count(), 2);
         assert!(!mac.contains("/download/windows") && !mac.contains("isn't publicly available") && !mac.contains("{{WAITLIST_LABEL}}") && !mac.contains("{{FOOTER}}"));
-        // Each offered system has its one-line install, and help that
-        // shows when Download is pressed.
-        assert!(mac.contains("curl -fsSL https://i-ide.dev/install.sh | sh") && mac.contains("id=\"after-mac\"") && !mac.contains("install.ps1"));
+        // Each offered system has its one-line install, with her key in it,
+        // and help that shows when Download is pressed.
+        assert!(mac.contains("curl -fsSL https://i-ide.dev/install.sh | I_KEY=k3y sh") && mac.contains("id=\"after-mac\"") && !mac.contains("install.ps1"));
+        assert!(mac.contains("Signed in as ann@example.com") && mac.contains("href=\"/auth/signout\""));
         // Windows alone: no Mac steps.
-        let windows = download_page(|platform| (platform == "windows").then(|| "https://example.com/I.zip".to_string()));
+        let windows = download_page(|platform| (platform == "windows").then(|| "https://example.com/I.zip".to_string()), Some(&ann));
         assert!(windows.contains("href=\"/download/windows\"") && !windows.contains("Open Anyway"));
-        assert!(windows.contains("irm https://i-ide.dev/install.ps1 | iex") && !windows.contains("install.sh"));
-        // The scripts themselves are served as plain text.
-        assert!(INSTALL_SH.starts_with("#!/bin/sh") && INSTALL_SH.contains("/download/mac") && INSTALL_SH.contains("/download/linux"));
-        assert!(INSTALL_PS1.contains("/download/windows"));
+        assert!(windows.contains("$env:I_KEY='k3y'; irm https://i-ide.dev/install.ps1 | iex") && !windows.contains("install.sh"));
+        // The scripts themselves are served as plain text, and say who the download is for.
+        assert!(INSTALL_SH.starts_with("#!/bin/sh") && INSTALL_SH.contains("fetch mac") && INSTALL_SH.contains("fetch linux") && INSTALL_SH.contains("$site/download/$1$ask"));
+        assert!(INSTALL_PS1.contains("/download/windows$ask") && INSTALL_PS1.contains("?key=$key") && INSTALL_SH.contains("?join=$code"));
+    }
+
+    #[test]
+    fn nobody_downloads_without_signing_in_first() {
+        let page = download_page(|_| Some("https://example.com/I".to_string()), None);
+        // Every button leads to sign-in, for that system's download.
+        for platform in ["mac", "windows", "linux"] {
+            assert!(page.contains(&format!("href=\"/auth/signin?download={platform}\">Download</a>")));
+            assert!(!page.contains(&format!("href=\"/download/{platform}\"")));
+        }
+        // No install line either: it comes with the person's key.
+        assert!(!page.contains("install.sh") && !page.contains("install.ps1") && !page.contains("I_KEY") && !page.contains("\" data-platform=\""));
+        assert!(page.contains("Sign in with Google or GitHub to download") && !page.contains("Signed in as"));
+        // What a system's name may be, and where a sign-in for it lands.
+        assert_eq!(download_platform(Some("linux")), "linux");
+        assert_eq!(download_platform(Some("https://evil.example")), "");
+        assert_eq!(after_site_sign_in("windows"), "/download?get=windows");
+        assert_eq!(after_site_sign_in("//evil.example"), "/download");
+    }
+
+    #[test]
+    fn a_browser_is_known_only_by_a_website_pass() {
+        let headers = |cookie: String| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            headers
+        };
+        let pass = crate::auth::create_site_pass("ann", "secret").unwrap();
+        assert_eq!(site_user(&headers(format!("theme=dark; i_account={pass}")), "secret"), Some("ann".to_string()));
+        assert_eq!(site_user(&headers(format!("i_account={pass}")), "another-secret"), None);
+        // The app's own sign-in is never taken from a cookie, and a website
+        // pass is not a sign-in to anything else.
+        let app = crate::auth::create_jwt("ann", "secret").unwrap();
+        assert_eq!(site_user(&headers(format!("i_account={app}")), "secret"), None);
+        assert!(crate::auth::decode_jwt(&pass, "secret").unwrap().scope.is_some());
+        assert_eq!(site_user(&axum::http::HeaderMap::new(), "secret"), None);
+        let set = site_cookie(&pass);
+        assert!(set.starts_with("i_account=") && set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Path=/"));
     }
 
     #[tokio::test]
@@ -825,15 +977,36 @@ mod tests {
 
     #[tokio::test]
     async fn the_signin_page_passes_the_ides_key_on_safely() {
-        let response = signin(Query(SigninQuery {
-            redirect_port: Some(4242),
-            public_key: Some("a\"><script>".to_string()),
-        }))
+        let state = crate::test_state(crate::db::init_pool("sqlite::memory:").await.unwrap());
+        let response = signin(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(SigninQuery { redirect_port: Some(4242), public_key: Some("a\"><script>".to_string()), download: None }),
+        )
         .await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("/auth/github?redirect_port=4242&public_key=a%22%3E%3Cscript%3E"));
         assert!(body.contains("/auth/google?redirect_port=4242"));
-        assert!(!body.contains("a\"><script>"));
+        assert!(!body.contains("a\"><script>") && body.contains("<h1>Sign in to I</h1>") && !body.contains("{{"));
+    }
+
+    #[tokio::test]
+    async fn the_signin_page_for_a_download_carries_only_a_systems_name() {
+        let state = crate::test_state(crate::db::init_pool("sqlite::memory:").await.unwrap());
+        let open = |download: Option<&str>, headers: axum::http::HeaderMap| {
+            signin(State(state.clone()), headers, Query(SigninQuery { redirect_port: None, public_key: None, download: download.map(str::to_string) }))
+        };
+        let page = body(open(Some("windows"), axum::http::HeaderMap::new()).await).await;
+        assert!(page.contains("<h1>Sign in to download I</h1>") && page.contains("/auth/google?download=windows") && page.contains("/auth/github?download=windows"));
+        // Anything that isn't a system's name is dropped, not passed on.
+        let page = body(open(Some("\"><script>"), axum::http::HeaderMap::new()).await).await;
+        assert!(page.contains("/auth/google?download=\"") && !page.contains("<script>"));
+        // Already signed in here: straight on to the download.
+        let pass = crate::auth::create_site_pass("ann", &state.jwt_secret).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::COOKIE, format!("i_account={pass}").parse().unwrap());
+        let response = open(Some("mac"), headers).await;
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/download?get=mac");
     }
 }

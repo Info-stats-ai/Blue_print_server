@@ -1,9 +1,13 @@
 #!/bin/sh
 # Installs I, the code editor for teams and their AIs: https://i-ide.dev
 #
-#   curl -fsSL https://i-ide.dev/install.sh | sh
+# Sign in at https://i-ide.dev/download and the page gives you your own line,
+# with your key in it:
 #
-# With a session's code, it also takes you into that session:
+#   curl -fsSL https://i-ide.dev/install.sh | I_KEY=yourkey sh
+#
+# Invited to a session? Its link gives you a line with the session's code,
+# which also takes you into that session:
 #
 #   curl -fsSL https://i-ide.dev/install.sh | sh -s -- K7QF3M
 #
@@ -22,6 +26,23 @@ case "$code" in
 esac
 invite=""
 [ -n "$code" ] && invite="i-ide://i-mode/join/$code"
+
+# Who the download is for: your own key, or the session you were invited to.
+key="${I_KEY:-}"
+case "$key" in
+  *[!A-Za-z0-9]*) key="" ;;
+esac
+ask=""
+[ -n "$code" ] && ask="?join=$code"
+[ -n "$key" ] && ask="?key=$key"
+
+# Fetches the installer for system $1 into file $2.
+fetch() {
+  if ! curl -fL --progress-bar "$site/download/$1$ask" -o "$2"; then
+    echo "The download didn't start. Sign in at $site/download and copy your own install line from there."
+    exit 1
+  fi
+}
 
 work="$(mktemp -d)"
 
@@ -42,7 +63,7 @@ Darwin)
     exit 1
   fi
   echo "Downloading I..."
-  curl -fL --progress-bar "$site/download/mac" -o "$work/I.dmg"
+  fetch mac "$work/I.dmg"
   mkdir "$work/disk"
   if ! hdiutil attach -nobrowse -readonly -mountpoint "$work/disk" "$work/I.dmg" >/dev/null 2>&1; then
     echo "The download couldn't be opened. Try again, or get I from $site/download"
@@ -70,7 +91,7 @@ Linux)
   fi
   trap 'rm -rf "$work"' EXIT
   echo "Downloading I..."
-  curl -fL --progress-bar "$site/download/linux" -o "$work/I.tar.gz"
+  fetch linux "$work/I.tar.gz"
   # Until the Linux package is out, the link leads back to the download page.
   if ! tar -tzf "$work/I.tar.gz" >/dev/null 2>&1; then
     echo "I for Linux isn't out yet. Leave your email at $site/download and we'll write when it is."

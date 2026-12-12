@@ -144,14 +144,25 @@ impl Provider {
     }
 }
 
+/// Where a sign-in ends up once the provider has said who it is.
+#[derive(Clone, Debug, PartialEq)]
+enum Destination {
+    /// The app on the person's own computer, listening on `port`.
+    /// `public_key` is absent for a caller that hasn't adopted the
+    /// encrypted-exchange flow yet: `back_to_the_app` falls back to the old
+    /// direct-token redirect in that case. See this module's doc comment
+    /// for why present means encrypted.
+    App { port: u16, public_key: Option<String> },
+    /// The website, in the same browser: it is signed in there, and the
+    /// download of `platform` starts ("" starts none). Never an address
+    /// from the request, so a link can't send a signed-in browser elsewhere.
+    Site { platform: &'static str },
+}
+
 struct PendingAuth {
-    redirect_port: u16,
+    destination: Destination,
     provider: Provider,
     created_at: Instant,
-    // Absent for a caller that hasn't adopted the encrypted-exchange flow
-    // yet — `callback` falls back to the old direct-token redirect in that
-    // case. See this module's doc comment for why present means encrypted.
-    public_key: Option<String>,
 }
 
 /// The CSRF-nonce -> pending-login map, keyed by a random token embedded as
@@ -170,7 +181,7 @@ impl OAuthState {
         Self::default()
     }
 
-    async fn issue(&self, provider: Provider, redirect_port: u16, public_key: Option<String>) -> String {
+    async fn issue(&self, provider: Provider, destination: Destination) -> String {
         let mut pending = self.pending.write().await;
         // Opportunistic cleanup on every issue, so an map of abandoned
         // logins can't grow without bound — there's no separate sweep task
@@ -181,16 +192,15 @@ impl OAuthState {
         pending.insert(
             token.clone(),
             PendingAuth {
-                redirect_port,
+                destination,
                 provider,
                 created_at: Instant::now(),
-                public_key,
             },
         );
         token
     }
 
-    async fn consume(&self, state: &str, provider: Provider) -> Option<(u16, Option<String>)> {
+    async fn consume(&self, state: &str, provider: Provider) -> Option<Destination> {
         let mut pending = self.pending.write().await;
         // Only removes the entry on an actual match — a mismatched provider
         // or a lookup against someone else's state must not burn a token
@@ -202,9 +212,7 @@ impl OAuthState {
         if !matches {
             return None;
         }
-        pending
-            .remove(state)
-            .map(|entry| (entry.redirect_port, entry.public_key))
+        pending.remove(state).map(|entry| entry.destination)
     }
 }
 
@@ -232,8 +240,7 @@ pub struct ExchangeState {
 struct PendingProfile {
     user_id: String,
     token: String,
-    redirect_port: u16,
-    public_key: Option<String>,
+    destination: Destination,
     email: String,
     name: String,
     created_at: Instant,
@@ -317,15 +324,20 @@ fn require_client_secret(provider: Provider) -> anyhow::Result<String> {
 
 #[derive(Debug, Deserialize)]
 pub struct StartQuery {
-    pub redirect_port: u16,
+    // From the app: the port it listens on. Absent when the sign-in was
+    // started on the website, for a download.
+    pub redirect_port: Option<u16>,
     // Base64url-encoded DER public key (`String::try_from(rpc::auth::PublicKey)`).
     // Absent falls back to the old unencrypted redirect — see this module's
     // doc comment.
     pub public_key: Option<String>,
+    // From the website: the system whose download follows the sign-in.
+    pub download: Option<String>,
 }
 
-/// `GET /auth/{provider}?redirect_port=PORT&public_key=...` — redirects the
-/// browser to the provider's consent screen.
+/// `GET /auth/{provider}?redirect_port=PORT&public_key=...` (from the app)
+/// or `?download=mac` (from the website) — redirects the browser to the
+/// provider's consent screen.
 pub async fn start(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -337,10 +349,11 @@ pub async fn start(
         require_client_id(provider).map_err(|error| AppError::Internal(error.to_string()))?;
     let redirect_uri =
         callback_url(provider).map_err(|error| AppError::Internal(error.to_string()))?;
-    let oauth_state = state
-        .oauth
-        .issue(provider, query.redirect_port, query.public_key)
-        .await;
+    let destination = match query.redirect_port {
+        Some(port) => Destination::App { port, public_key: query.public_key },
+        None => Destination::Site { platform: crate::site::download_platform(query.download.as_deref()) },
+    };
+    let oauth_state = state.oauth.issue(provider, destination).await;
 
     let url = format!(
         "{}?client_id={}&redirect_uri={}&scope={}&state={}&response_type=code",
@@ -371,11 +384,11 @@ pub async fn callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     Query(query): Query<CallbackQuery>,
-) -> Result<Redirect, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse as _;
     let provider = Provider::parse(&provider)
         .ok_or_else(|| AppError::BadRequest(format!("unknown oauth provider: {provider}")))?;
-    let Some((redirect_port, public_key)) = state.oauth.consume(&query.state, provider).await
-    else {
+    let Some(destination) = state.oauth.consume(&query.state, provider).await else {
         return Err(AppError::BadRequest(
             "invalid or expired oauth state".into(),
         ));
@@ -385,15 +398,22 @@ pub async fn callback(
     let login = match result {
         Ok(login) => login,
         Err(error) => {
-            return Ok(Redirect::to(&format!(
-                "http://localhost:{redirect_port}/?error={}",
-                urlencoding::encode(&error.to_string())
-            )));
+            return Ok(match destination {
+                Destination::App { port, .. } => {
+                    Redirect::to(&format!("http://localhost:{port}/?error={}", urlencoding::encode(&error.to_string()))).into_response()
+                }
+                // On the website there is a page to say it on.
+                Destination::Site { .. } => {
+                    eprintln!("oauth: a website sign-in failed: {error:#}");
+                    crate::site::signin_expired_page()
+                }
+            });
         }
     };
 
     // An account with no name yet is new to us: ask who they are before the
-    // app hears back. One that answered before goes straight through.
+    // app (or the download) hears back. One that answered before goes
+    // straight through.
     let known: Option<(String,)> = sqlx::query_as("SELECT name FROM users WHERE id = ?").bind(&login.user_id).fetch_optional(&state.pool).await.unwrap_or(None);
     if known.is_none_or(|(name,)| name.trim().is_empty()) {
         let ticket = state
@@ -401,16 +421,21 @@ pub async fn callback(
             .hold_for_profile(PendingProfile {
                 user_id: login.user_id,
                 token: login.token,
-                redirect_port,
-                public_key,
+                destination,
                 email: login.email,
                 name: login.name.unwrap_or_default(),
                 created_at: Instant::now(),
             })
             .await;
-        return Ok(Redirect::to(&format!("/auth/profile?ticket={ticket}")));
+        return Ok(Redirect::to(&format!("/auth/profile?ticket={ticket}")).into_response());
     }
-    Ok(Redirect::to(&back_to_the_app(&state, redirect_port, public_key, login.user_id, login.token).await))
+    Ok(match destination {
+        Destination::App { port, public_key } => Redirect::to(&back_to_the_app(&state, port, public_key, login.user_id, login.token).await).into_response(),
+        Destination::Site { platform } => {
+            let pass = crate::auth::create_site_pass(&login.user_id, &state.jwt_secret)?;
+            ([(axum::http::header::SET_COOKIE, crate::site::site_cookie(&pass))], Redirect::to(&crate::site::after_site_sign_in(platform))).into_response()
+        }
+    })
 }
 
 /// The address on the person's own computer that hands the sign-in to the
@@ -511,8 +536,22 @@ pub async fn save_profile(State(state): State<AppState>, axum::Form(form): axum:
         return again("We couldn't save that just now. Please try again.");
     }
     state.exchange.profile_done(&form.ticket).await;
-    let onward = back_to_the_app(&state, waiting.redirect_port, waiting.public_key, waiting.user_id, waiting.token).await;
-    crate::site::signed_in_page(Some(&onward))
+    match waiting.destination {
+        Destination::App { port, public_key } => {
+            let onward = back_to_the_app(&state, port, public_key, waiting.user_id, waiting.token).await;
+            crate::site::signed_in_page(Some(&onward))
+        }
+        Destination::Site { platform } => {
+            let Ok(pass) = crate::auth::create_site_pass(&waiting.user_id, &state.jwt_secret) else {
+                return crate::site::signin_expired_page();
+            };
+            let mut page = crate::site::signed_in_page(Some(&crate::site::after_site_sign_in(platform)));
+            if let Ok(cookie) = axum::http::HeaderValue::from_str(&crate::site::site_cookie(&pass)) {
+                page.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
+            }
+            page
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -732,8 +771,7 @@ mod tests {
             .hold_for_profile(PendingProfile {
                 user_id: "u1".into(),
                 token: "t".into(),
-                redirect_port: 4242,
-                public_key: None,
+                destination: Destination::App { port: 4242, public_key: None },
                 email: "a@b.co".into(),
                 name: "Ada".into(),
                 created_at: Instant::now(),
@@ -758,8 +796,7 @@ mod tests {
             .hold_for_profile(PendingProfile {
                 user_id: user_id.clone(),
                 token: "the-token".into(),
-                redirect_port: 4242,
-                public_key: None,
+                destination: Destination::App { port: 4242, public_key: None },
                 email: "ada@example.com".into(),
                 name: String::new(),
                 created_at: Instant::now(),
@@ -792,6 +829,36 @@ mod tests {
         assert_eq!(saved.0, "Ada Lovelace");
     }
 
+    #[tokio::test]
+    async fn a_new_account_signing_in_for_a_download_ends_signed_in_with_it_starting() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let state = crate::test_state(pool.clone());
+        let user_id = find_or_create_user(&state, "ada@example.com").await.unwrap();
+        let ticket = state
+            .exchange
+            .hold_for_profile(PendingProfile {
+                user_id: user_id.clone(),
+                token: "the-token".into(),
+                destination: Destination::Site { platform: "mac" },
+                email: "ada@example.com".into(),
+                name: String::new(),
+                created_at: Instant::now(),
+            })
+            .await;
+        let response = save_profile(State(state.clone()), axum::Form(ProfileForm { ticket, name: "Ada Lovelace".into(), phone: String::new(), company: String::new() })).await;
+        // This browser is now signed in to the website as her, and nothing
+        // of the app's own sign-in went to the browser.
+        let cookie = response.headers().get(axum::http::header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && !cookie.contains("the-token"));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap());
+        assert_eq!(crate::site::site_user(&headers, &state.jwt_secret), Some(user_id));
+        // And the page takes her to the download she asked for.
+        let page = String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(page.contains("url=/download?get=mac") && page.contains("your download") && !page.contains("localhost"));
+    }
+
     #[test]
     fn parses_known_providers_only() {
         assert_eq!(Provider::parse("github"), Some(Provider::Github));
@@ -802,9 +869,8 @@ mod tests {
     #[tokio::test]
     async fn state_round_trips_and_is_single_use() {
         let oauth = OAuthState::new();
-        let token = oauth
-            .issue(Provider::Github, 51234, Some("pub-key".to_string()))
-            .await;
+        let app = Destination::App { port: 51234, public_key: Some("pub-key".to_string()) };
+        let token = oauth.issue(Provider::Github, app.clone()).await;
 
         assert_eq!(
             oauth.consume(&token, Provider::Google).await,
@@ -813,7 +879,7 @@ mod tests {
         );
 
         let consumed = oauth.consume(&token, Provider::Github).await;
-        assert_eq!(consumed, Some((51234, Some("pub-key".to_string()))));
+        assert_eq!(consumed, Some(app));
         assert_eq!(
             oauth.consume(&token, Provider::Github).await,
             None,

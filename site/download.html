@@ -47,6 +47,17 @@ document.addEventListener("click", function (event) {
     if (next) { next.hidden = false; next.scrollIntoView({ behavior: "smooth", block: "center" }); }
   }
 });
+// Back from signing in for a download: it starts, and its steps show.
+(function () {
+  var get = new URLSearchParams(location.search).get("get");
+  if (["mac", "windows", "linux"].indexOf(get) < 0) return;
+  var link = document.querySelector('a[data-platform="' + get + '"]');
+  if (!link) return;
+  history.replaceState(null, "", "/download");
+  var next = document.getElementById("after-" + get);
+  if (next) { next.hidden = false; next.scrollIntoView({ block: "center" }); }
+  location.href = link.getAttribute("href");
+})();
 document.getElementById("waitlist").addEventListener("submit", async function (event) {
   event.preventDefault();
   var note = document.getElementById("waitlist-note");

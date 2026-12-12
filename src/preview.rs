@@ -235,6 +235,11 @@ pub async fn open(State(state): State<AppState>, Path(params): Path<HashMap<Stri
 pub async fn fallback(State(state): State<AppState>, request: Request) -> Response {
     let Some(token) = cookie_token(request.headers()) else {
         crate::usage::count_page(&state, &request);
+        // The download page depends on who is looking: signed in, it has
+        // the buttons and that person's own install line.
+        if request.uri().path().trim_end_matches('/') == "/download" {
+            return crate::site::download_for(&state, request.headers()).await;
+        }
         return crate::site::page(request.uri().path());
     };
     let path = request

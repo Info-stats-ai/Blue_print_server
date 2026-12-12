@@ -1,8 +1,12 @@
 # Installs I, the code editor for teams and their AIs: https://i-ide.dev
 #
-#   irm https://i-ide.dev/install.ps1 | iex
+# Sign in at https://i-ide.dev/download and the page gives you your own line,
+# with your key in it:
 #
-# With a session's code, it also takes you into that session:
+#   $env:I_KEY='yourkey'; irm https://i-ide.dev/install.ps1 | iex
+#
+# Invited to a session? Its link gives you a line with the session's code,
+# which also takes you into that session:
 #
 #   $env:I_JOIN='K7QF3M'; irm https://i-ide.dev/install.ps1 | iex
 #
@@ -15,10 +19,18 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 }
 # A code is letters, digits, dots and dashes; anything else is ignored.
 $code = if ($env:I_JOIN -match '^[A-Za-z0-9.-]+$') { $env:I_JOIN } else { "" }
+# Who the download is for: your own key, or the session you were invited to.
+$key = if ($env:I_KEY -match '^[A-Za-z0-9]+$') { $env:I_KEY } else { "" }
+$ask = if ($key) { "?key=$key" } elseif ($code) { "?join=$code" } else { "" }
 $setup = Join-Path $env:TEMP "I-setup.exe"
 Write-Host "Downloading I..."
 $ProgressPreference = "SilentlyContinue"
-Invoke-WebRequest -Uri "$site/download/windows" -OutFile $setup -UseBasicParsing
+try {
+  Invoke-WebRequest -Uri "$site/download/windows$ask" -OutFile $setup -UseBasicParsing
+} catch {
+  Write-Host "The download didn't start. Sign in at $site/download and copy your own install line from there."
+  return
+}
 # Until the Windows setup is out, the link leads back to the download page.
 $start = [System.IO.File]::ReadAllBytes($setup) | Select-Object -First 2
 if (-not ($start.Count -eq 2 -and $start[0] -eq 0x4D -and $start[1] -eq 0x5A)) {
