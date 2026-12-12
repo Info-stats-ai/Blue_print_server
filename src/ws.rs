@@ -1582,14 +1582,15 @@ impl Hub {
 
     /// Bulk-seeds a session's files/symbols directly (bypassing the CRDT
     /// path, the same way `restore_file` does) — used only to rehydrate a
-    /// freshly-created, still-empty channel from its last DB checkpoint
-    /// after a server restart (see `rehydrate_session_from_checkpoint`). A
+    /// freshly-created, still-empty channel, main lane and branch lanes,
+    /// from what was stored before a server restart (see `rehydrate_session`). A
     /// no-op if the channel already has files, so it can never clobber live
     /// state with a stale checkpoint.
     pub async fn seed_files_if_empty(
         &self,
         session_id: &str,
         files: HashMap<String, String>,
+        branch_files: HashMap<String, HashMap<String, String>>,
         blueprint: String,
     ) {
         // Parsed before the lock, same reason as `save_file` — and more
@@ -1609,16 +1610,30 @@ impl Hub {
         let mut map = self.inner.write().await;
         if let Some(channel) = map.get_mut(session_id)
             && channel.files.is_empty()
+            && channel.branch_files.is_empty()
         {
             for (path, content, path_symbols) in parsed {
                 channel.symbols.insert(path.clone(), path_symbols);
                 channel.file_order.push(path.clone());
                 channel.files.insert(path, content);
             }
+            for (branch, mut files) in branch_files {
+                files.retain(|path, _| !crate::guard::is_build_leftover(path));
+                if !files.is_empty() {
+                    channel.branch_files.insert(branch, files);
+                }
+            }
             if channel.blueprint.is_empty() {
                 channel.blueprint = blueprint;
             }
         }
+    }
+
+    /// Whether the live session holds any file, in any lane. (Asked on every
+    /// join, so it copies nothing.)
+    pub async fn has_files(&self, session_id: &str) -> bool {
+        let map = self.inner.read().await;
+        map.get(session_id).is_some_and(|channel| !channel.files.is_empty() || channel.branch_files.values().any(|files| !files.is_empty()))
     }
 
     /// Overwrites a file's content directly, without going through the CRDT
@@ -2894,11 +2909,11 @@ async fn handle_socket(
             .await;
     }
     // A channel with no files yet might be brand new, or might be an empty
-    // shell the server just recreated after a restart — rehydrate from the
-    // last DB checkpoint before anyone reads from it. A no-op (fast: one
-    // indexed SELECT) when the channel already has state, which is the
-    // common case on every join after the first.
-    rehydrate_session_from_checkpoint(&state, &session_id).await;
+    // shell the server just recreated after a restart: its files come back
+    // from what was stored before anyone reads from it. A no-op when the
+    // channel already has files, which is the common case on every join
+    // after the first.
+    rehydrate_session(&state, &session_id).await;
 
     let contracts: Vec<Contract> = sqlx::query_as("SELECT * FROM contracts WHERE session_id = ?")
         .bind(&session_id)
@@ -4667,20 +4682,46 @@ async fn handle_client_message(
     }
 }
 
-/// Rehydrates a freshly-created, still-empty session channel from its most
-/// recent automatic checkpoint (see `checkpoint.rs`) — the piece that lets a
-/// session's files/blueprint survive a *server* restart, as opposed to
-/// `Hub::remove_peer`'s doc comment, which covers everyone merely
-/// disconnecting while the process stays up. A no-op whenever the channel
-/// already has files, so a slow DB round trip never races a channel that's
-/// already live. Chat history has no durable copy and isn't recovered here
-/// — only `files`/`blueprint` are checkpointed today.
-async fn rehydrate_session_from_checkpoint(state: &AppState, session_id: &str) {
-    if !state.hub.get_all_files(session_id).await.is_empty() {
+/// One rebuild of a session at a time: after a restart every member
+/// reconnects at once, and each would otherwise read the whole session back.
+fn rehydrating(session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static TURNS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let mut turns = TURNS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Entries nobody is waiting on any more are dropped as others arrive.
+    turns.retain(|_, turn| std::sync::Arc::strong_count(turn) > 1);
+    turns.entry(session_id.to_string()).or_default().clone()
+}
+
+/// How far before a checkpoint the history is still read from: slack for
+/// clocks, never the reason a save is missed.
+const CHECKPOINT_SLACK: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Brings back the files of a freshly-created, still-empty session channel:
+/// what lets a session survive a *server* restart (a deploy, a crash), as
+/// opposed to `Hub::remove_peer`'s doc comment, which covers everyone merely
+/// disconnecting while the process stays up.
+///
+/// Two stored things make the session whole again. Its newest automatic
+/// checkpoint (see `checkpoint.rs`) holds every file as of a moment up to
+/// five minutes back, live typing included. The version history holds every
+/// save since, each recorded before its sender was told it arrived, and the
+/// files removed since. Together: nothing a person was told is shared goes
+/// missing, and no teammate's copy is handed an older version to take.
+/// Branch lanes come back from the history alone.
+///
+/// A no-op whenever the channel already has files, so a slow read never
+/// races a channel that's already live.
+async fn rehydrate_session(state: &AppState, session_id: &str) {
+    if state.hub.has_files(session_id).await {
         return;
     }
-    let row: Option<(String, Option<String>)> = match sqlx::query_as(
-        "SELECT content, files FROM execution_plans WHERE session_id = ? AND status = 'checkpoint' ORDER BY created_at DESC LIMIT 1",
+    let turn = rehydrating(session_id);
+    let _turn = turn.lock().await;
+    if state.hub.has_files(session_id).await {
+        return;
+    }
+    let row: Option<(String, Option<String>, chrono::DateTime<chrono::Utc>)> = match sqlx::query_as(
+        "SELECT content, files, created_at FROM execution_plans WHERE session_id = ? AND status = 'checkpoint' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(session_id)
     .fetch_optional(&state.pool)
@@ -4689,42 +4730,48 @@ async fn rehydrate_session_from_checkpoint(state: &AppState, session_id: &str) {
         Ok(row) => row,
         Err(error) => {
             eprintln!("ws: checkpoint lookup failed for session {session_id}: {error}");
-            return;
+            None
         }
     };
-
-    let Some((content, files_json)) = row else {
-        return;
-    };
-    let Some(files_json) = files_json else {
-        return;
-    };
-    let loaded = match state.pool.acquire().await {
-        Ok(mut conn) => crate::history::snapshot_load(&mut conn, session_id, &files_json).await,
-        Err(error) => Err(error),
-    };
-    let files: HashMap<String, String> = match loaded {
-        Ok(files) => files,
-        Err(error) => {
-            eprintln!("ws: couldn't read the checkpoint of session {session_id}: {error}");
-            return;
+    let mut files: HashMap<String, String> = HashMap::new();
+    let mut blueprint = String::new();
+    let mut taken_at = None;
+    if let Some((content, Some(files_json), created_at)) = row {
+        let loaded = match state.pool.acquire().await {
+            Ok(mut conn) => crate::history::snapshot_load(&mut conn, session_id, &files_json).await,
+            Err(error) => Err(error),
+        };
+        match loaded {
+            Ok(loaded) => {
+                files = loaded;
+                taken_at = Some(created_at);
+                // `content` is the sentinel string when the blueprint was
+                // empty at checkpoint time (see `checkpoint::write_checkpoint`):
+                // that is "no blueprint", not text to put back.
+                if content != "Automatic checkpoint" {
+                    blueprint = content;
+                }
+            }
+            // Unreadable: the history alone is read, from its start.
+            Err(error) => eprintln!("ws: couldn't read the checkpoint of session {session_id}: {error}"),
         }
-    };
-    if files.is_empty() {
+    }
+    let since = taken_at.map(|at| (at - CHECKPOINT_SLACK).to_rfc3339());
+    let mut branch_files = HashMap::new();
+    match crate::history::newest_files(&state.pool, session_id, since.as_deref()).await {
+        Ok((mut lanes, removed)) => {
+            for path in removed {
+                files.remove(&path);
+            }
+            files.extend(lanes.remove("").unwrap_or_default());
+            branch_files = lanes;
+        }
+        Err(error) => eprintln!("ws: couldn't read back the saves of session {session_id}: {error}"),
+    }
+    if files.is_empty() && branch_files.is_empty() {
         return;
     }
-    // `content` is the sentinel string when the blueprint was empty at
-    // checkpoint time (see `checkpoint::write_checkpoint`) — treat that as
-    // "no blueprint" rather than literally restoring that placeholder text.
-    let blueprint = if content == "Automatic checkpoint" {
-        String::new()
-    } else {
-        content
-    };
-    state
-        .hub
-        .seed_files_if_empty(session_id, files, blueprint)
-        .await;
+    state.hub.seed_files_if_empty(session_id, files, branch_files, blueprint).await;
 }
 
 /// True if `user_id` owns `session_id` — the same owner-authority check
@@ -5614,6 +5661,72 @@ mod tests {
             .flatten()
             .expect("a real edit is a change");
         assert_eq!((change.added, change.removed), (1, 0));
+    }
+
+    /// A session's stored state, as the server writes it while running.
+    async fn stored_session() -> AppState {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let url = format!("sqlite://{}", directory.join("test.db").display());
+        let pool = crate::db::init_pool(&url).await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash, created_at) VALUES ('alice', 'a@x', 'h', 'now')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, name, owner_id, created_at) VALUES ('s1', 's', 'alice', 'now')").execute(&pool).await.unwrap();
+        crate::test_state(pool)
+    }
+
+    #[tokio::test]
+    async fn a_session_comes_back_with_every_confirmed_save_after_a_restart() {
+        let state = stored_session().await;
+        let pool = state.pool.clone();
+        // Shared and saved, then the server stops before any checkpoint.
+        for (path, branch, content) in
+            [("a.rs", "", "one\n"), ("b.rs", "", "kept\n"), ("gone.rs", "", "bye\n"), ("f.rs", "feature", "branch work\n")]
+        {
+            crate::history::record(&pool, "s1", path, branch, content, None, "alice", Some("share")).await.unwrap();
+        }
+        crate::history::record(&pool, "s1", "a.rs", "", "two\n", Some("one\n"), "alice", None).await.unwrap();
+        crate::history::record_removal(&pool, "s1", "gone.rs", "").await.unwrap();
+
+        // The server is back: the first person to join finds an empty channel.
+        state.hub.add_peer("s1", "bob").await;
+        rehydrate_session(&state, "s1").await;
+        let main = state.hub.files_in("s1", &Lane::Main).await;
+        assert_eq!(main.get("a.rs").map(String::as_str), Some("two\n"), "the newest save, not the first");
+        assert_eq!(main.get("b.rs").map(String::as_str), Some("kept\n"));
+        assert!(!main.contains_key("gone.rs"), "a file removed for everyone stays removed");
+        assert!(!main.contains_key("f.rs"), "a branch's file isn't in the main lane");
+        let branch = state.hub.files_in("s1", &Lane::Branch("feature".to_string())).await;
+        assert_eq!(branch.get("f.rs").map(String::as_str), Some("branch work\n"));
+
+        // Someone joining later changes nothing: live files are never replaced.
+        state.hub.save_file("s1", "a.rs".to_string(), "three\n".to_string()).await;
+        rehydrate_session(&state, "s1").await;
+        assert_eq!(state.hub.files_in("s1", &Lane::Main).await.get("a.rs").map(String::as_str), Some("three\n"));
+    }
+
+    #[tokio::test]
+    async fn what_was_saved_after_the_last_checkpoint_comes_back_too() {
+        let state = stored_session().await;
+        let pool = state.pool.clone();
+        let before: HashMap<String, String> =
+            [("old.rs", "as checkpointed\n"), ("edited.rs", "v1\n"), ("removed.rs", "x\n")].map(|(path, text)| (path.to_string(), text.to_string())).into();
+        for (path, content) in &before {
+            crate::history::record(&pool, "s1", path, "", content, None, "alice", Some("share")).await.unwrap();
+        }
+        // The checkpoint was taken two minutes ago...
+        crate::checkpoint::write_checkpoint(&state, "s1", &before, "", chrono::Utc::now() - chrono::Duration::seconds(120)).await.unwrap();
+        // ...and since then one file changed, one was added, one removed.
+        crate::history::record(&pool, "s1", "edited.rs", "", "v2\n", Some("v1\n"), "alice", None).await.unwrap();
+        crate::history::record(&pool, "s1", "new.rs", "", "fresh\n", None, "alice", Some("share")).await.unwrap();
+        crate::history::record_removal(&pool, "s1", "removed.rs", "").await.unwrap();
+
+        state.hub.add_peer("s1", "bob").await;
+        rehydrate_session(&state, "s1").await;
+        let main = state.hub.files_in("s1", &Lane::Main).await;
+        assert_eq!(main.get("old.rs").map(String::as_str), Some("as checkpointed\n"));
+        assert_eq!(main.get("edited.rs").map(String::as_str), Some("v2\n"), "not the checkpoint's older version");
+        assert_eq!(main.get("new.rs").map(String::as_str), Some("fresh\n"), "shared after the checkpoint");
+        assert!(!main.contains_key("removed.rs"), "removed after the checkpoint");
+        assert_eq!(main.len(), 3);
     }
 
     #[tokio::test]

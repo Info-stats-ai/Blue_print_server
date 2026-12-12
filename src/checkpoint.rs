@@ -70,6 +70,10 @@ pub async fn run_checkpoint_sweep(state: AppState) {
         interval.tick().await;
 
         let mut tasks: tokio::task::JoinSet<CheckpointTaskResult> = tokio::task::JoinSet::new();
+        // The moment the copies are taken, not the moment each is written
+        // (a large session takes a while): a session coming back after a
+        // restart adds every save from this moment on.
+        let taken_at = Utc::now();
         for (session_id, files, blueprint) in state.hub.active_session_snapshots().await {
             let hash = snapshot_hash(&files);
             if last_hash.get(&session_id) == Some(&hash) {
@@ -78,7 +82,7 @@ pub async fn run_checkpoint_sweep(state: AppState) {
             let state = state.clone();
             let task_session_id = session_id.clone();
             tasks.spawn(async move {
-                let result = write_checkpoint(&state, &task_session_id, &files, &blueprint).await;
+                let result = write_checkpoint(&state, &task_session_id, &files, &blueprint, taken_at).await;
                 (task_session_id, hash, result)
             });
             while tasks.len() >= MAX_CONCURRENT_CHECKPOINTS {
@@ -122,11 +126,12 @@ fn record_one_result(
     }
 }
 
-async fn write_checkpoint(
+pub(crate) async fn write_checkpoint(
     state: &AppState,
     session_id: &str,
     files: &HashMap<String, String>,
     blueprint: &str,
+    taken_at: chrono::DateTime<Utc>,
 ) -> anyhow::Result<()> {
     // Live editing changes files keystroke by keystroke without a "save" to
     // hang a version on, so the history takes one here, every few minutes,
@@ -137,14 +142,14 @@ async fn write_checkpoint(
         }
     }
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now();
+    let now = taken_at;
     let files_json = {
         let mut conn = state.pool.acquire().await?;
         crate::history::snapshot_save(&mut conn, session_id, files).await?
     };
     // The blueprint rides in `content` — the same column a human-authored
     // plan uses for its free-text description — distinguished from those by
-    // `status = 'checkpoint'`, which `ws::rehydrate_session_from_checkpoint`
+    // `status = 'checkpoint'`, which `ws::rehydrate_session`
     // filters on specifically so it never mistakes a human plan's content
     // for blueprint markdown.
     let content = if blueprint.is_empty() {

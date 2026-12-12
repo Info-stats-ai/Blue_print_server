@@ -101,3 +101,29 @@ So a teammate's keystroke or cursor reaches others in roughly one round trip
   per-IP rate limit (100 then 1 per 600 ms) throttled websocket connects
   between sections; the benchmark waits it out. Real teammates come from
   different IPs.
+
+## 7. Sharing a large project, and what survives a failure (2026-12-11)
+
+`bench/share.py`, release build on localhost, 10,000 files of the Linux
+kernel (137 MB). Every file a newcomer received was checked against the
+SHA-256 of what was shared; none was damaged in any run.
+
+| Scenario | Result |
+|---|---|
+| One person shares, one newcomer fetches | shared in 13.5 s, fetched in 7.2 s; server 502 MB |
+| Ten newcomers fetch at once, a batch at a time | all complete, 24 s each |
+| Ten newcomers ask for every batch at once (as the app does) and read slowly | all complete, 40 s each; server memory rose from 328 MB to 1,156 MB |
+| A newcomer's connection cut 15 times | complete after 42 s |
+| Server killed right after the share | **before the fix: the session came back with 0 files; after: all 10,000**, first person back in after 1.6 s |
+| Server killed 40% into the share | **before: none of the 3,936 confirmed files kept; after: all kept**, the sender sent the other 6,060 |
+| A session at its ceiling | the rest refused, told once, what was shared stays |
+| 1,500 files (23 MB) over 80 ms and 20 Mbit/s | shared in 14 s, fetched in 14 s |
+
+The fix: a session used to come back from its newest checkpoint alone (taken
+every five minutes), so a restart lost whatever was shared or saved since. It
+now adds every save recorded after that checkpoint (`ws::rehydrate_session`).
+
+Not covered here: the app's own share (it counts a file as shared when it is
+queued, and has nothing that resends after a dropped connection), more than
+ten newcomers at once on a project this size (each one's answers wait in the
+server's memory), and a full disk.

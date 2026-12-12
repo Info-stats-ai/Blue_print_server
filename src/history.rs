@@ -381,6 +381,61 @@ pub async fn is_removed(pool: &sqlx::SqlitePool, session_id: &str, path: &str, b
     newest.is_none_or(|newest| newest <= removed)
 }
 
+/// What the history says a session's files are now, lane by lane ("" is the
+/// main lane): the newest version of every file that wasn't removed for
+/// everyone since. Every save is recorded here before its sender is told it
+/// arrived, so this is what a session comes back with after the server
+/// stops without warning, where a checkpoint is minutes old.
+///
+/// With `main_since`, the main lane holds only files with a version from that
+/// moment on (a checkpoint taken then has the rest). The second value is the
+/// main lane's removed files, to take out of that checkpoint.
+pub async fn newest_files(
+    pool: &sqlx::SqlitePool,
+    session_id: &str,
+    main_since: Option<&str>,
+) -> Result<(std::collections::HashMap<String, std::collections::HashMap<String, String>>, Vec<String>), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let removals: std::collections::HashMap<(String, String), i64> = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT branch, path, MAX(after_version) FROM file_removals WHERE session_id = ? GROUP BY branch, path",
+    )
+    .bind(session_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(branch, path, after)| ((branch, path), after))
+    .collect();
+    let newest: Vec<(String, String, i64, String, Option<Vec<u8>>, String)> = sqlx::query_as(
+        "SELECT v.branch, v.path, v.id, v.hash, v.chunks, v.created_at FROM file_versions v \
+         JOIN (SELECT MAX(id) AS id FROM file_versions WHERE session_id = ? GROUP BY branch, path) newest ON newest.id = v.id",
+    )
+    .bind(session_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut lanes: std::collections::HashMap<String, std::collections::HashMap<String, String>> = std::collections::HashMap::new();
+    let mut removed = Vec::new();
+    for (branch, path, id, hash, chunks, created_at) in newest {
+        if removals.get(&(branch.clone(), path.clone())).is_some_and(|after| id <= *after) {
+            if branch.is_empty() {
+                removed.push(path);
+            }
+            continue;
+        }
+        if branch.is_empty() && main_since.is_some_and(|since| created_at.as_str() < since) {
+            continue;
+        }
+        // One version that can't be read back (its contents were deleted)
+        // doesn't cost the session every other file.
+        match row_content(&mut conn, session_id, &hash, chunks.as_deref()).await {
+            Ok(content) => {
+                lanes.entry(branch).or_default().insert(path, content);
+            }
+            Err(error) => eprintln!("history: version {id} of {path} in {session_id} can't be read back: {error}"),
+        }
+    }
+    Ok((lanes, removed))
+}
+
 /// Each file of `session_id` on `branch` as it was right after version
 /// `version_id`, and the files first shared after it.
 pub async fn project_at(

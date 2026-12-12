@@ -681,8 +681,16 @@ mod tests {
         let alone = arrived(&pool, "s2", "ben").await;
         left(&pool, ann).await;
         left(&pool, alone).await;
-        // Ben's first stay was an hour long and is still open.
-        sqlx::query("UPDATE session_stays SET joined_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') WHERE id = ?")
+        // Ben's first stay began an hour ago and is still open. (In the first
+        // hour of a day, as long ago as today allows: the numbers go by the
+        // day a stay began, and this test once failed between midnight and
+        // one in the morning, UTC.)
+        let minutes: i64 = sqlx::query_scalar("SELECT MIN(60, CAST((julianday('now') - julianday(date('now'))) * 1440 AS INTEGER))")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let hour = (minutes as f64 / 6.0).round() / 10.0;
+        sqlx::query(&format!("UPDATE session_stays SET joined_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-{minutes} minutes') WHERE id = ?"))
             .bind(ben.unwrap())
             .execute(&pool)
             .await
@@ -698,7 +706,7 @@ mod tests {
         assert_eq!(today["sessions_used"], 2);
         assert_eq!(today["sessions_with_two_or_more_people"], 1);
         assert_eq!(today["connections_carried"], 3);
-        assert_eq!(today["hours_in_sessions"], 1.0);
+        assert_eq!(today["hours_in_sessions"], hour);
         assert_eq!(today["hours_solo"], 0.3);
         assert_eq!(numbers["by_day"].as_array().unwrap().len(), 30);
         assert_eq!(numbers["by_day"][0]["active_people"], 2);
@@ -714,7 +722,7 @@ mod tests {
         assert_eq!(person("ann@example.com")["days_used_last_30"], 1);
         assert_eq!(person("ann@example.com")["hours_solo_last_30"], 0.3);
         assert_eq!(person("ann@example.com")["version"], "1.26.0 macos");
-        assert_eq!(person("ben@example.com")["hours_in_sessions_last_30"], 1.0);
+        assert_eq!(person("ben@example.com")["hours_in_sessions_last_30"], hour);
         assert_eq!(person("cy@example.com")["last_seen"], "");
         assert_ne!(person("ben@example.com")["last_seen"], "");
         assert!(!numbers["people"].as_array().unwrap().iter().any(|person| person["email"].as_str().unwrap().ends_with("@blueprint.invalid")));
