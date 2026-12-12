@@ -172,27 +172,70 @@ pub fn installer(platform: &str) -> Option<String> {
     set.or_else(|| PUBLISHED[at].load(std::sync::atomic::Ordering::Relaxed).then(|| format!("{RELEASES}/{file}")))
 }
 
-/// The newest release's files, each with GitHub's running count of how
-/// often it was fetched. `None` when GitHub couldn't be asked.
-async fn newest_release_files(client: &reqwest::Client) -> Option<Vec<(String, i64)>> {
-    let answer = client
+/// The token that reads the releases page (`RELEASES_TOKEN`), when the owner
+/// has set one. With it the installers can be kept private: nobody fetches
+/// one without going through this site, so every download has a name on it.
+fn releases_token() -> Option<String> {
+    std::env::var("RELEASES_TOKEN").ok().map(|token| token.trim().to_string()).filter(|token| !token.is_empty())
+}
+
+/// Where GitHub's own interface keeps each installer of the newest release
+/// (Mac, Windows, Linux), as last looked: asked there with the token, it
+/// answers with an address for the file that works for a few minutes.
+static INSTALLER_ADDRESSES: [std::sync::RwLock<Option<String>>; 3] = [std::sync::RwLock::new(None), std::sync::RwLock::new(None), std::sync::RwLock::new(None)];
+
+/// A release's files as GitHub lists them: each one's name, GitHub's running
+/// count of how often it was fetched, and where its interface keeps it.
+fn release_files(release: &Value) -> Vec<(String, i64, String)> {
+    release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|asset| Some((asset["name"].as_str()?.to_string(), asset["download_count"].as_i64()?, asset["url"].as_str()?.to_string())))
+        .collect()
+}
+
+/// The newest release's files. `None` when GitHub couldn't be asked.
+async fn newest_release_files(client: &reqwest::Client) -> Option<Vec<(String, i64, String)>> {
+    let mut ask = client
         .get("https://api.github.com/repos/Info-stats-ai/i-ide-releases/releases/latest")
         .header(reqwest::header::USER_AGENT, "i-ide-site")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?;
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if let Some(token) = releases_token() {
+        ask = ask.bearer_auth(token);
+    }
+    let answer = ask.send().await.ok()?;
     if !answer.status().is_success() {
         return None;
     }
-    let release = answer.json::<Value>().await.ok()?;
-    Some(
-        release["assets"]
-            .as_array()?
-            .iter()
-            .filter_map(|asset| Some((asset["name"].as_str()?.to_string(), asset["download_count"].as_i64()?)))
-            .collect(),
-    )
+    Some(release_files(&answer.json::<Value>().await.ok()?))
+}
+
+/// An address for `platform`'s installer that works for a few minutes, for
+/// one person who has just been let through. Only with the owner's token;
+/// `None` otherwise, and the public address is used.
+async fn passing_link(at: usize) -> Option<String> {
+    let token = releases_token()?;
+    let address = INSTALLER_ADDRESSES[at].read().ok()?.clone()?;
+    // GitHub answers with where the file is; the browser is sent there, the
+    // file itself never passes through this server.
+    static ASKER: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let asker = ASKER
+        .get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(15)).build().ok())
+        .as_ref()?;
+    let answer = asker
+        .get(address)
+        .bearer_auth(token)
+        .header(reqwest::header::USER_AGENT, "i-ide-site")
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .ok()?;
+    if !answer.status().is_redirection() {
+        eprintln!("usage: GitHub didn't hand out an installer's address: {}", answer.status());
+        return None;
+    }
+    answer.headers().get(reqwest::header::LOCATION)?.to_str().ok().filter(|link| link.starts_with("https://")).map(str::to_string)
 }
 
 /// Adds what GitHub's count for `platform`'s installer grew by since the
@@ -220,12 +263,19 @@ async fn note_fetches(pool: &SqlitePool, platform: &str, count: i64) -> Result<(
 /// five minutes had made up nearly all of that count.
 pub fn spawn_installer_watch(pool: SqlitePool, client: reqwest::Client) {
     tokio::spawn(async move {
+        println!(
+            "installers: {}",
+            if releases_token().is_some() { "handed out one person at a time, with RELEASES_TOKEN" } else { "at their public addresses (no RELEASES_TOKEN)" }
+        );
         loop {
             if let Some(files) = newest_release_files(&client).await {
                 for (at, (platform, _, file)) in INSTALLERS.iter().enumerate() {
-                    let found = files.iter().find(|(name, _)| name == file);
+                    let found = files.iter().find(|(name, ..)| name == file);
                     PUBLISHED[at].store(found.is_some(), std::sync::atomic::Ordering::Relaxed);
-                    if let Some((_, count)) = found
+                    if let Ok(mut address) = INSTALLER_ADDRESSES[at].write() {
+                        *address = found.map(|(_, _, address)| address.clone());
+                    }
+                    if let Some((_, count, _)) = found
                         && let Err(error) = note_fetches(&pool, platform, *count).await
                     {
                         eprintln!("usage: couldn't note GitHub's count for {platform}: {error}");
@@ -356,6 +406,10 @@ async fn send_installer(state: &AppState, method: axum::http::Method, headers: &
         _ => &NEW_DOWNLOADS[2],
     };
     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // With the owner's token the file has no public address: this person
+    // gets one of their own, good for a few minutes.
+    let at = INSTALLERS.iter().position(|(name, _, _)| *name == platform).unwrap_or(0);
+    let link = passing_link(at).await.unwrap_or(link);
     Redirect::temporary(&link).into_response()
 }
 
@@ -1012,6 +1066,20 @@ mod tests {
         assert_eq!((latest["system"].as_str(), latest["how"].as_str()), (Some("windows"), Some("a session's invite")));
         assert_eq!(numbers["recent_downloads"][2]["who"], "Ann Lee, ann@example.com");
         assert!(text.contains("- invited by Ann Lee, session \"s\": Windows"), "{text}");
+    }
+
+    #[test]
+    fn a_releases_files_are_read_as_github_lists_them() {
+        let release = json!({ "tag_name": "v1.26.0", "assets": [
+            { "name": "I-mac-arm64.dmg", "download_count": 133, "url": "https://api.github.com/repos/o/r/releases/assets/1", "browser_download_url": "https://github.com/o/r/releases/download/v1.26.0/I-mac-arm64.dmg" },
+            { "name": "notes.txt", "download_count": 2, "url": "https://api.github.com/repos/o/r/releases/assets/2" },
+            { "name": "half-uploaded.bin" },
+        ]});
+        assert_eq!(
+            release_files(&release),
+            [("I-mac-arm64.dmg".to_string(), 133, "https://api.github.com/repos/o/r/releases/assets/1".to_string()), ("notes.txt".to_string(), 2, "https://api.github.com/repos/o/r/releases/assets/2".to_string())]
+        );
+        assert!(release_files(&json!({ "message": "Not Found" })).is_empty());
     }
 
     #[tokio::test]
