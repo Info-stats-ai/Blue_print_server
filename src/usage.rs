@@ -691,21 +691,28 @@ pub async fn numbers(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     .await?;
 
     // The newest accounts, each with how much it has been used.
-    let people: Vec<(String, String, String, Option<String>, f64, f64, f64, String)> = sqlx::query_as(&format!(
+    let people: Vec<(String, String, String, Option<String>, f64, f64, f64, String, String, String, String, String)> = sqlx::query_as(&format!(
         "SELECT users.email, users.signed_in_with, date(users.created_at), date(users.last_seen_at), \
            CAST((SELECT COUNT(*) FROM (SELECT day FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days') \
                  UNION SELECT date(joined_at) FROM session_stays WHERE user_id = users.id AND date(joined_at) >= date('now', '-29 days'))) AS REAL), \
            COALESCE((SELECT SUM({stay_hours}) FROM session_stays WHERE user_id = users.id AND date(joined_at) >= date('now', '-29 days')), 0.0), \
            COALESCE((SELECT SUM(solo_minutes) / 60.0 FROM usage_days WHERE user_id = users.id AND day >= date('now', '-29 days')), 0.0), \
-           COALESCE((SELECT app_version || ' ' || os FROM usage_days WHERE user_id = users.id ORDER BY day DESC LIMIT 1), '') \
+           COALESCE((SELECT app_version || ' ' || os FROM usage_days WHERE user_id = users.id ORDER BY day DESC LIMIT 1), ''), \
+           users.name, users.company, users.phone, \
+           COALESCE((SELECT group_concat(platform, ', ') FROM (SELECT DISTINCT platform FROM downloads WHERE user_id = users.id ORDER BY platform)), '') \
          FROM users WHERE {PEOPLE} ORDER BY users.created_at DESC LIMIT 300"
     ))
     .fetch_all(pool)
     .await?;
     let people: Vec<Value> = people
         .into_iter()
-        .map(|(email, how, joined, last_seen, days, session_hours, solo_hours, version)| {
+        .map(|(email, how, joined, last_seen, days, session_hours, solo_hours, version, name, company, phone, downloaded)| {
             json!({
+                "name": name,
+                "company": company,
+                "phone": phone,
+                // The systems they downloaded I for (sign-in comes before a download).
+                "downloaded": downloaded,
                 "email": email,
                 "signs_in_with": if how.is_empty() { "unknown".to_string() } else { how },
                 "joined": joined,
@@ -832,6 +839,11 @@ mod tests {
         let (_, text) = owner_note(&pool, "2000-01-01T00:00:00Z", [1, 1, 1]).await.unwrap().unwrap();
         assert!(text.contains("- Ann Lee, ann@example.com: Mac") && text.contains("- Ann Lee, ann@example.com: Linux") && text.contains("- through a session's invite: Windows"), "{text}");
         assert!(!text.contains("no name on it"));
+        // And the numbers page shows it beside her name.
+        let numbers = numbers(&pool).await.unwrap();
+        let ann = numbers["people"].as_array().unwrap().iter().find(|person| person["email"] == "ann@example.com").unwrap();
+        assert_eq!(ann["name"], "Ann Lee");
+        assert_eq!(ann["downloaded"], "linux, mac");
     }
 
     #[tokio::test]
